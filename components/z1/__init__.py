@@ -15,6 +15,7 @@ from esphome.const import (
     DEVICE_CLASS_RUNNING,
     ENTITY_CATEGORY_DIAGNOSTIC,
     UNIT_MILLIMETER,
+    UNIT_PERCENT,
     UNIT_SECOND,
 )
 
@@ -30,6 +31,8 @@ CONF_TOOL = "tool"
 CONF_NEXT_TOOL = "next_tool"
 CONF_TOOL_LENGTH = "tool_length"
 CONF_JOB_TIME = "job_time"
+CONF_JOB_PROGRESS = "job_progress"
+CONF_TIME_LEFT = "time_left"
 CONF_ONLINE = "online"
 CONF_TOOL_CHANGE = "tool_change"
 CONF_JOB_ACTIVE = "job_active"
@@ -55,6 +58,13 @@ SENSORS = {
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
     CONF_JOB_TIME: sensor.sensor_schema(
+        unit_of_measurement=UNIT_SECOND, device_class=DEVICE_CLASS_DURATION, accuracy_decimals=0
+    ),
+    # Only for files long enough to tell (z1_tracker.h, job_progress).
+    CONF_JOB_PROGRESS: sensor.sensor_schema(
+        unit_of_measurement=UNIT_PERCENT, icon="mdi:progress-clock", accuracy_decimals=0
+    ),
+    CONF_TIME_LEFT: sensor.sensor_schema(
         unit_of_measurement=UNIT_SECOND, device_class=DEVICE_CLASS_DURATION, accuracy_decimals=0
     ),
 }

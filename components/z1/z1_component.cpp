@@ -92,6 +92,9 @@ void Z1Component::publish_(uint32_t now) {
   pub(this->next_tool_s_, next >= 0 ? (float) next : NAN);
   pub(this->tool_length_s_, t.tool_length(now));
   pub(this->job_time_s_, t.job_active(now) ? (float) t.job_seconds(now) : NAN);
+  const int progress = t.job_progress(now), left = t.job_eta_seconds(now);
+  pub(this->job_progress_s_, progress >= 0 ? (float) progress : NAN);
+  pub(this->time_left_s_, left >= 0 ? (float) left : NAN);
   pub(this->tool_change_bs_, t.tool_change(now));
   // One log line per change of what matters at the machine.
   const std::string summary = std::string(online ? ::z1lib::state_name(t.state(now)) : "Offline") +

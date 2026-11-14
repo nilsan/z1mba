@@ -12,13 +12,25 @@ substitutions:
 packages:
   screen: !include ../packages/screen.yaml
 
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [z1_epaper]
+
 display:
-  - platform: epaper_spi
+  # epaper_spi with a 5.5 s refresh in place of 19.5 s (components/z1_epaper).
+  # For ESPHome's own driver: platform epaper_spi, model weact-2.9in-3c.
+  - platform: z1_epaper
     id: z1_display
-    model: weact-2.9in-3c
+    model: weact-2.9in-3c-fast
     rotation: 90
     cs_pin: ${screen_cs}
     dc_pin: ${screen_dc}
     reset_pin: ${screen_reset}
     busy_pin: ${screen_busy}
     update_interval: never  # z1_screen asks for each redraw
+    # z1_screen replaces this at boot. Without a lambda, epaper_spi shows its
+    # RGB test card and redraws every minute.
+    lambda: |-
+      // drawn by z1_screen

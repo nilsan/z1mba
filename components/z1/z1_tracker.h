@@ -9,6 +9,7 @@
 //
 // Times are milliseconds from millis(); differences are unsigned so they
 // survive the 49-day wrap.
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -61,6 +62,7 @@ class Tracker {
   }
 
   void on_status(uint32_t now, const Status &st) {
+    track_progress_(st);
     status_ = st;
     have_status_ = true;
     last_status_ = now;
@@ -131,11 +133,58 @@ class Tracker {
   bool job_active(uint32_t now) const { return online(now) && have_status_ && status_.has_job; }
   uint32_t job_seconds(uint32_t now) const { return job_active(now) ? status_.job_seconds : 0; }
   int job_percent(uint32_t now) const { return job_active(now) ? status_.job_percent : 0; }
+  // How far the job is, 0-100, or -1 when that cannot be told. Studio streams
+  // the job and the percentage counts bytes sent, while the Z1 buffers about
+  // 224 lines ahead: on a short file it reads 60-90 % from the first second and
+  // means nothing, on a long one it follows the cutting closely. So it only
+  // counts when the first reading of the job was low.
+  int job_progress(uint32_t now) const {
+    return job_active(now) && prog_known_ && prog_p0_ <= PROGRESS_FIRST_MAX ? status_.job_percent : -1;
+  }
+  // Seconds left, or -1: the rate since the first reading, once it has run a
+  // while. The job clock stops during a tool change, so the wait for the
+  // button does not count as cutting time.
+  int job_eta_seconds(uint32_t now) const {
+    if (job_progress(now) < 0) return -1;
+    const uint32_t dt = status_.job_seconds - prog_t0_;
+    const int dp = status_.job_percent - prog_p0_;
+    if (dt < ETA_MIN_SECONDS || dp < ETA_MIN_PERCENT) return -1;
+    if (status_.job_percent >= 100) return 0;
+    return static_cast<int>(static_cast<uint64_t>(100 - status_.job_percent) * dt / static_cast<uint32_t>(dp));
+  }
+
   int halt(uint32_t now) const { return online(now) && have_status_ ? status_.halt : 0; }
+  // Spindle rpm (0 when stopped, -1 unknown) and the feed and spindle overrides in % (100 = none).
+  int spindle_rpm(uint32_t now) const {
+    return online(now) && have_status_ && !std::isnan(status_.spindle_rpm) ? static_cast<int>(status_.spindle_rpm) : -1;
+  }
+  int feed_override(uint32_t now) const { return online(now) && have_status_ ? status_.feed_override : 100; }
+  int spindle_override(uint32_t now) const { return online(now) && have_status_ ? status_.spindle_override : 100; }
   bool alarm(uint32_t now) const { return state(now) == State::ALARM || halt(now) > 0; }
   const Status &status() const { return status_; }
 
  private:
+  static constexpr int PROGRESS_FIRST_MAX = 20;  // % at the first reading: the file is long enough
+  static constexpr uint32_t ETA_MIN_SECONDS = 120;
+  static constexpr int ETA_MIN_PERCENT = 2;
+
+  // The first reading of each job, which the rate is measured from.
+  void track_progress_(const Status &st) {
+    if (!st.has_job) {
+      prog_known_ = false;
+      return;
+    }
+    if (!prog_known_ || st.job_seconds < prog_t0_ || st.job_percent < prog_p0_) {
+      prog_known_ = true;
+      prog_t0_ = st.job_seconds;
+      prog_p0_ = st.job_percent;
+    }
+  }
+
+  bool prog_known_ = false;
+  uint32_t prog_t0_ = 0;
+  int prog_p0_ = 0;
+
   TrackerConfig cfg_;
   std::string ip_, name_, name_filter_;
   uint16_t port_ = 0;

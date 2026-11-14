@@ -16,10 +16,18 @@ font:
   - file: "gfonts://Roboto Condensed@700"
     id: z1_font_big
     size: ${font_big}
-    glyphs: "!-0123456789?LPTaebor"
+    glyphs: "!-0123456789?LPTabeors"
+
+# The time of day, from the network, for "done about 15:10" and "since 14:21".
+# The time zone is the one of the computer that builds the firmware; set
+# timezone: here to change it.
+time:
+  - platform: sntp
+    id: z1_time
 
 z1_screen:
   display_id: z1_display
+  time_id: z1_time
   font_small: z1_font_small
   font_medium: z1_font_medium
   font_big: z1_font_big

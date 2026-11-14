@@ -22,3 +22,8 @@ esp32:
 
 psram:
   mode: octal
+
+# Logs on the "COM" USB-C (the CH343 on UART0), the port you flash through.
+# ESPHome's default on the S3 is the other USB-C, the chip's own USB.
+logger:
+  hardware_uart: UART0

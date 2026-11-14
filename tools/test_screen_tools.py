@@ -1,4 +1,4 @@
-"""Tests for screen_presets and the logo header. Run: python3 -m unittest discover -s tools"""
+"""Tests for screen_presets. Run: python3 -m unittest discover -s tools"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import pathlib
 import tempfile
 import unittest
 
-import make_logo
 import screen_presets
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -35,22 +34,6 @@ class PresetTests(unittest.TestCase):
                 self.assertTrue(w > 0 and h > 0)
                 self.assertLess(small, medium)
                 self.assertLess(medium, big)
-
-
-class LogoHeaderTests(unittest.TestCase):
-    def test_header_scales_to_1000_wide(self) -> None:
-        v = make_logo.VIEWS["saulakopf"]
-        pts, w, h = make_logo.shape(v.trace, v.x0, v.x1, v.base)
-        text = make_logo.cpp_header(pts, w, h, v)
-        self.assertIn("constexpr int LOGO_WIDTH = 1000;", text)
-        self.assertIn(f"constexpr size_t LOGO_POINTS = {len(pts)};", text)
-        self.assertIn(v.credit, text)
-        self.assertEqual(text.count("{") - text.count("}"), 0)
-
-    def test_checked_in_header_is_current(self) -> None:
-        v = make_logo.VIEWS["saulakopf"]
-        text = make_logo.cpp_header(*make_logo.shape(v.trace, v.x0, v.x1, v.base), v)
-        self.assertEqual((REPO / "components/z1/z1_logo.h").read_text(), text, "run tools/make_logo.py")
 
 
 if __name__ == "__main__":

@@ -135,7 +135,7 @@ inline const char *halt_reason(int code) {
     case 11: return "Cover open";
     case 12: return "Probe not detected";
     case 13: return "Emergency stop";
-    case 14: return "Power supply overheated";
+    case 14: return "PSU overheated";
     case 15: return "Not homed";
     case 21: return "Hard limit";
     case 22: return "Motor error X";
@@ -162,7 +162,9 @@ struct Status {
   uint32_t job_seconds = 0;
   int halt = 0;   // H:, 0 = none
   int model = 0;  // C: first field, 3 = Z1, 4 = Z1 Pro
-  float spindle_rpm = NAN;
+  float spindle_rpm = NAN;  // S: current rpm, target, override %, ...
+  int spindle_override = 100;
+  int feed_override = 100;  // F: current feed, requested feed, override %
 };
 
 namespace detail {
@@ -221,6 +223,9 @@ inline bool parse_status(const std::string &text, Status &st) {
           st.model = (int) v[0];
         } else if (key == "S" && n >= 1) {
           st.spindle_rpm = (float) v[0];
+          if (n >= 3) st.spindle_override = (int) std::lround(v[2]);
+        } else if (key == "F" && n >= 3) {
+          st.feed_override = (int) std::lround(v[2]);
         }
       }
     }

@@ -32,6 +32,8 @@ class Z1Component : public Component {
   void set_next_tool_sensor(sensor::Sensor *s) { next_tool_s_ = s; }
   void set_tool_length_sensor(sensor::Sensor *s) { tool_length_s_ = s; }
   void set_job_time_sensor(sensor::Sensor *s) { job_time_s_ = s; }
+  void set_job_progress_sensor(sensor::Sensor *s) { job_progress_s_ = s; }
+  void set_time_left_sensor(sensor::Sensor *s) { time_left_s_ = s; }
   void set_online_binary_sensor(binary_sensor::BinarySensor *s) { online_bs_ = s; }
   void set_tool_change_binary_sensor(binary_sensor::BinarySensor *s) { tool_change_bs_ = s; }
   void set_job_active_binary_sensor(binary_sensor::BinarySensor *s) { job_active_bs_ = s; }
@@ -51,6 +53,7 @@ class Z1Component : public Component {
 
   text_sensor::TextSensor *state_ts_{nullptr}, *halt_ts_{nullptr}, *ip_ts_{nullptr};
   sensor::Sensor *tool_s_{nullptr}, *next_tool_s_{nullptr}, *tool_length_s_{nullptr}, *job_time_s_{nullptr};
+  sensor::Sensor *job_progress_s_{nullptr}, *time_left_s_{nullptr};
   binary_sensor::BinarySensor *online_bs_{nullptr}, *tool_change_bs_{nullptr}, *job_active_bs_{nullptr},
       *alarm_bs_{nullptr};
 };

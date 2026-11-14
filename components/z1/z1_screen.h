@@ -4,33 +4,55 @@
 // draw() below), which is ESPHome's display on the device (components/z1_screen)
 // and a recorder in the native tests.
 //
-//   View      the few facts the screen shows, taken from the Tracker
-//   Content   the words for a View: header, the big "hero" text, detail lines
+//   View      the facts the screen shows, from the Tracker (make_view) and from
+//             what happened before (Journal: job done, when a change began)
+//   Content   the words for a View: a state band, the big bit, detail lines
 //   draw()    lays Content out on the canvas from its width and height
 //   Refresher decides when a changed View is worth an e-paper refresh
+//
+// The design, for a screen read from across the room:
+//  - the band at the top says what the machine is doing by its colour alone:
+//    white when idle, black when busy, red when it needs you;
+//  - the big text is the bit (in red, to load, at a tool change);
+//  - the lines beside it say what is useful in that state: time left and when
+//    it will be done, which bit comes out, how long a job took;
+//  - red text is for what is out of the ordinary (an override, an alarm).
+// Clock times change only with the state, never by the minute.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
-#include "z1_logo.h"
 #include "z1_tracker.h"
 
 namespace z1lib {
 
-enum class Mode : uint8_t { OFFLINE, IDLE, JOB, TOOL_CHANGE, ALARM };
+enum class Mode : uint8_t { OFFLINE, SLEEP, IDLE, DONE, JOB, PAUSED, TOOL_CHANGE, ALARM };
 
 struct View {
   Mode mode = Mode::OFFLINE;
   State state = State::UNKNOWN;
-  int tool = -1;         // in the spindle; -1 none, or measuring the new one
-  int wanted = -1;       // the bit to load, at a tool change
-  int job_minutes = -1;  // rounded down to the step; -1 without a job
+  int tool = -1;          // in the spindle; -1 none, or measuring the new one
+  int wanted = -1;        // the bit to load, at a tool change
+  int job_minutes = -1;   // rounded down to the step; -1 without a job
+  int left_minutes = -1;  // time left, rounded up to the step; -1 unknown
+  int progress = -1;      // 0-100; -1 unknown (a short file, or no job)
   int halt = 0;
+  int rpm = -1;           // spindle, rounded to 100; -1 unknown, 0 stopped
+  int feed_pct = 100;     // overrides
+  int spindle_pct = 100;
+  int finish_clock = -1;  // minute of the day the job should be done; -1 unknown
+  int since_clock = -1;   // minute of the day this began: a tool change, the Z1 going
+                          // offline or to sleep; or the last job ended
+  int done_minutes = -1;  // how long the last job took (Job done, and Idle after it)
+  bool stopped = false;   // the last job ended in an alarm
 
   bool operator==(const View &o) const {
     return mode == o.mode && state == o.state && tool == o.tool && wanted == o.wanted &&
-           job_minutes == o.job_minutes && halt == o.halt;
+           job_minutes == o.job_minutes && left_minutes == o.left_minutes && progress == o.progress &&
+           halt == o.halt && rpm == o.rpm && feed_pct == o.feed_pct && spindle_pct == o.spindle_pct &&
+           finish_clock == o.finish_clock && since_clock == o.since_clock && done_minutes == o.done_minutes &&
+           stopped == o.stopped;
   }
   bool operator!=(const View &o) const { return !(*this == o); }
 };
@@ -40,25 +62,97 @@ struct View {
 inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
   View v;
   if (!t.online(now)) return v;
+  const int step = std::max(1, minute_step);
   v.state = t.state(now);
   v.tool = t.tool(now);
   v.halt = t.halt(now);
   if (t.job_active(now)) {
-    const int step = std::max(1, minute_step);
     v.job_minutes = static_cast<int>(t.job_seconds(now) / 60) / step * step;
+    v.progress = t.job_progress(now);
+    const int left = t.job_eta_seconds(now);
+    if (left >= 0) v.left_minutes = std::max(1, (left + 59) / 60 + step - 1) / step * step;
+    const int rpm = t.spindle_rpm(now);
+    v.rpm = rpm < 0 ? -1 : (rpm + 50) / 100 * 100;
+    v.feed_pct = t.feed_override(now);
+    v.spindle_pct = t.spindle_override(now);
   }
+  // A tool change runs from the moment the Z1 names the new bit (several
+  // seconds before it stops and asks for it) until the new bit is measured:
+  // after the button the state is Run again, with -1 in the spindle.
+  const int wanted = t.status().tool_wanted;
+  const bool measuring = t.job_active(now) && t.tool(now) < 0 && wanted >= 0;
   if (t.alarm(now)) {
     v.mode = Mode::ALARM;
-  } else if (t.tool_change(now)) {
+  } else if (t.tool_change(now) || t.pending_tool(now) >= 0 || measuring) {
     v.mode = Mode::TOOL_CHANGE;
     // The wanted field, not pending_tool(): while the new bit is measured the
     // spindle reads -1 and the screen should keep showing which bit it is.
-    v.wanted = t.status().tool_wanted;
+    v.wanted = wanted;
+  } else if (v.state == State::SLEEP) {
+    v.mode = Mode::SLEEP;
+  } else if (v.state == State::HOLD || v.state == State::PAUSE || v.state == State::WAIT) {
+    v.mode = Mode::PAUSED;
   } else {
     v.mode = t.job_active(now) ? Mode::JOB : Mode::IDLE;
   }
   return v;
 }
+
+// The View plus what the Tracker alone cannot say: that a job has just ended
+// (and how long it took), and the clock times things happened at. clock_s is
+// the time of day in seconds, -1 when the clock is not set.
+class Journal {
+ public:
+  explicit Journal(uint32_t done_for_ms = 12UL * 3600 * 1000) : done_for_ms_(done_for_ms) {}
+
+  View observe(const Tracker &t, uint32_t now, int32_t clock_s, int minute_step = 5) {
+    View v = make_view(t, now, minute_step);
+    const int step = std::max(1, minute_step);
+    const int clock_min = clock_s >= 0 ? static_cast<int>(clock_s / 60) : -1;
+    if (v.mode != last_mode_ && (v.mode == Mode::OFFLINE || v.mode == Mode::SLEEP || v.mode == Mode::TOOL_CHANGE))
+      began_clock_ = clock_min;
+    if (v.mode == Mode::OFFLINE) {  // the job did not end, the Z1 went away
+      last_mode_ = v.mode;
+      v.since_clock = began_clock_;
+      return v;
+    }
+    if (t.job_active(now)) {
+      if (!in_job_) stopped_ = false;  // a new job
+      job_seconds_ = t.job_seconds(now);
+      in_job_ = true;
+      done_ = false;
+      if (v.mode == Mode::ALARM) stopped_ = true;
+    } else if (in_job_) {
+      in_job_ = false;
+      done_ = true;
+      done_at_ = now;
+      done_minutes_ = static_cast<int>((job_seconds_ + 30) / 60);
+      done_clock_ = clock_min;
+    }
+    last_mode_ = v.mode;
+
+    if (v.mode == Mode::TOOL_CHANGE || v.mode == Mode::SLEEP) v.since_clock = began_clock_;
+    if (v.left_minutes >= 0 && clock_min >= 0)
+      v.finish_clock = (clock_min + v.left_minutes + step - 1) / step * step % (24 * 60);
+    if (v.mode == Mode::IDLE && done_) {
+      // "Job done" for a while, then idle with the last job beside the bit;
+      // its clock time only for a day, after that it would mislead.
+      const uint32_t ago = now - done_at_;
+      if (ago < done_for_ms_) v.mode = Mode::DONE;
+      v.done_minutes = done_minutes_;
+      v.stopped = stopped_;
+      if (ago < 24UL * 3600 * 1000) v.since_clock = done_clock_;
+    }
+    return v;
+  }
+
+ private:
+  uint32_t done_for_ms_;
+  Mode last_mode_ = Mode::OFFLINE;
+  bool in_job_ = false, done_ = false, stopped_ = false;
+  uint32_t job_seconds_ = 0, done_at_ = 0;
+  int done_minutes_ = -1, done_clock_ = -1, began_clock_ = -1;
+};
 
 // Makera's special tool numbers: 0 and 9999 are probes, 8888 the laser.
 inline std::string tool_label(int tool) {
@@ -70,51 +164,116 @@ inline std::string tool_label(int tool) {
   return buf;
 }
 
+inline std::string clock_text(int minute_of_day) {
+  char buf[8];
+  std::snprintf(buf, sizeof buf, "%d:%02d", minute_of_day / 60 % 24, minute_of_day % 60);
+  return buf;
+}
+
+inline std::string minutes_text(int minutes) {
+  if (minutes < 60) return std::to_string(minutes) + " min";
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%dh %02d", minutes / 60, minutes % 60);
+  return buf;
+}
+
 enum class Ink : uint8_t { PAPER, INK, ACCENT };  // white, black, red (black on two-colour screens)
 enum class Size : uint8_t { SMALL, MEDIUM, BIG };
 enum class Align : uint8_t { LEFT, CENTER, RIGHT };
+// The band's look: idle, busy, or "come here".
+enum class Band : uint8_t { CALM, BUSY, ACT };
+
+struct Line {
+  std::string text;
+  Size size = Size::SMALL;
+  Ink ink = Ink::INK;
+};
 
 struct Content {
-  std::string title;   // header, left
-  std::string corner;  // header, right
+  Band band = Band::CALM;
+  std::string title;   // in the band, left
+  std::string corner;  // in the band, right
   std::string hero;    // the one thing to read from across the room
   bool hero_alert = false;  // hero in paper on an accent block: act now
-  std::string lines[3];
-  bool logo = false;
+  Line lines[3];  // beside the hero; centred in the whole screen when there is no hero
+  int progress = -1;  // a bar along the bottom, 0-100; -1 none
 };
 
 inline Content compose(const View &v) {
   Content c;
-  if (v.job_minutes >= 0) c.corner = std::to_string(v.job_minutes) + " min";
+  const std::string elapsed = v.job_minutes >= 0 ? minutes_text(v.job_minutes) : "";
+  c.hero = tool_label(v.tool);
   switch (v.mode) {
     case Mode::OFFLINE:
+    case Mode::SLEEP:
       c.title = "z1mba";
-      c.lines[0] = "Z1 offline";
-      c.logo = true;
+      c.hero.clear();
+      c.lines[0] = {v.mode == Mode::OFFLINE ? "Z1 offline" : "Z1 asleep", Size::MEDIUM};
+      if (v.since_clock >= 0) c.lines[1] = {"since " + clock_text(v.since_clock)};
       break;
-    case Mode::ALARM:
-      c.title = "Alarm";
-      c.hero = "!";
-      c.hero_alert = true;
-      c.lines[0] = v.halt > 0 ? halt_reason(v.halt) : "Alarm";
-      c.lines[1] = "Check the machine";
+    case Mode::IDLE:
+      c.title = "Idle";
+      c.lines[0] = {"Ready", Size::MEDIUM};
+      if (v.done_minutes >= 0) {
+        c.lines[1] = {std::string(v.stopped ? "last job stopped " : "last job ") + minutes_text(v.done_minutes)};
+        if (v.since_clock >= 0) c.lines[2] = {"ended " + clock_text(v.since_clock)};
+      }
+      break;
+    case Mode::DONE:
+      c.band = Band::BUSY;
+      c.title = v.stopped ? "Job stopped" : "Job done";
+      if (v.since_clock >= 0) c.corner = clock_text(v.since_clock);
+      if (v.done_minutes >= 0) c.lines[0] = {"took " + minutes_text(v.done_minutes), Size::MEDIUM};
+      break;
+    case Mode::JOB: {
+      c.band = Band::BUSY;
+      c.title = state_name(v.state);
+      c.corner = elapsed;
+      c.progress = v.progress;
+      // Up to three lines, most useful first: time left, an override (red: out
+      // of the ordinary, so before the rest), when it will be done, the spindle.
+      int n = 0;
+      const auto add = [&](Line l) {
+        if (n < 3) c.lines[n++] = l;
+      };
+      if (v.left_minutes >= 0) add({minutes_text(v.left_minutes) + " left", Size::MEDIUM});
+      if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%", Size::SMALL, Ink::ACCENT});
+      if (v.spindle_pct != 100)
+        add({"Spindle override " + std::to_string(v.spindle_pct) + "%", Size::SMALL, Ink::ACCENT});
+      if (v.finish_clock >= 0) add({"done about " + clock_text(v.finish_clock)});
+      if (v.rpm > 0) add({std::to_string(v.rpm) + " rpm", n == 0 ? Size::MEDIUM : Size::SMALL});
+      break;
+    }
+    case Mode::PAUSED:
+      c.band = Band::ACT;
+      c.title = state_name(v.state);
+      c.corner = elapsed;
+      c.lines[0] = {"Job paused", Size::MEDIUM, Ink::ACCENT};
+      c.lines[1] = {"resume on the Z1"};
       break;
     case Mode::TOOL_CHANGE:
+      c.band = Band::ACT;
       c.title = "Tool change";
-      c.hero = tool_label(v.wanted);
+      c.corner = v.since_clock >= 0 ? "since " + clock_text(v.since_clock) : elapsed;
+      c.hero = v.wanted >= 0 ? tool_label(v.wanted) : "?";
       c.hero_alert = true;
-      c.lines[0] = v.wanted >= 0 ? "Load this bit" : "Load the next bit";
-      if (v.tool >= 0 && v.tool != v.wanted)
-        c.lines[1] = "Out: " + tool_label(v.tool);
-      else if (v.tool < 0)
-        c.lines[1] = "Measuring";
-      c.lines[2] = "then press the button";
+      if (v.tool < 0 && v.wanted >= 0) {
+        c.lines[0] = {"Measuring", Size::MEDIUM};
+        c.lines[1] = {"the new bit"};
+      } else {
+        if (v.tool >= 0 && v.tool != v.wanted) c.lines[0] = {"Remove " + tool_label(v.tool), Size::MEDIUM};
+        c.lines[1] = {v.wanted >= 0 ? "insert " + tool_label(v.wanted) : "insert the next bit"};
+        c.lines[2] = {"press the button"};
+      }
       break;
-    case Mode::JOB:
-    case Mode::IDLE:
-      c.title = state_name(v.state);
-      c.hero = tool_label(v.tool);
-      c.lines[0] = v.tool >= 0 ? "in the spindle" : "No bit";
+    case Mode::ALARM:
+      c.band = Band::ACT;
+      c.title = "Alarm";
+      c.corner = elapsed;
+      c.hero = "!";
+      c.hero_alert = true;
+      c.lines[0] = {v.halt > 0 ? halt_reason(v.halt) : "Alarm", Size::MEDIUM};
+      c.lines[1] = {"check the Z1"};
       break;
   }
   return c;
@@ -155,27 +314,6 @@ template<class C> void text_in(C &c, Box b, Size from, Ink ink, Align a, const s
   c.text(x, b.y + (b.h - c.text_height(size)) / 2, size, ink, a, t);
 }
 
-// The skyline from z1_logo.h, filled down to the bottom of the box.
-template<class C> void logo(C &c, Box b, Ink ink) {
-  if (b.w <= 0 || b.h <= 0) return;
-  // Keep the mark's proportions inside the box.
-  int w = b.w, h = b.w * LOGO_HEIGHT / LOGO_WIDTH;
-  if (h > b.h) {
-    h = b.h;
-    w = b.h * LOGO_WIDTH / LOGO_HEIGHT;
-  }
-  const int x0 = b.x + (b.w - w) / 2, y0 = b.y + b.h - h;
-  size_t seg = 0;
-  for (int px = 0; px < w; px++) {
-    const float fx = (px + 0.5f) * LOGO_WIDTH / w;
-    while (seg + 2 < LOGO_POINTS && LOGO[seg + 1][0] < fx) seg++;
-    const float ax = LOGO[seg][0], ay = LOGO[seg][1], bx = LOGO[seg + 1][0], by = LOGO[seg + 1][1];
-    const float fy = bx > ax ? ay + (by - ay) * std::clamp((fx - ax) / (bx - ax), 0.0f, 1.0f) : ay;
-    const int top = std::clamp(static_cast<int>(fy * h / LOGO_HEIGHT), 0, h - 1);
-    c.vline(x0 + px, y0 + top, h - top, ink);
-  }
-}
-
 }  // namespace detail
 
 template<class C> void draw(C &c, const Content &k) {
@@ -183,68 +321,96 @@ template<class C> void draw(C &c, const Content &k) {
   const int pad = std::max(2, std::min(W, H) / 40);
   c.fill(Ink::PAPER);
 
-  // Header: title left, job clock right, a rule under both.
-  const int head_h = c.text_height(Size::SMALL) + 2 * pad;
-  const int corner_w = k.corner.empty() ? 0 : std::min(W / 2, c.text_width(Size::SMALL, k.corner));
-  detail::text_in(c, {pad, 0, W - 3 * pad - corner_w, head_h}, Size::SMALL, Ink::INK, Align::LEFT, k.title);
-  detail::text_in(c, {W - pad - corner_w, 0, corner_w, head_h}, Size::SMALL, Ink::INK, Align::RIGHT, k.corner);
-  const int rule = std::max(1, pad / 2);
-  c.box({0, head_h, W, rule}, Ink::INK);
+  // The band: title left, corner right. White with a rule under it when calm,
+  // black when busy, red when the machine needs you.
+  const int band_h = c.text_height(Size::MEDIUM) + 2 * pad;
+  const Ink band_text = k.band == Band::CALM ? Ink::INK : Ink::PAPER;
+  if (k.band == Band::CALM)
+    c.box({0, band_h - std::max(1, pad / 2), W, std::max(1, pad / 2)}, Ink::INK);
+  else
+    c.box({0, 0, W, band_h}, k.band == Band::BUSY ? Ink::INK : Ink::ACCENT);
+  // The title comes first; the corner gets what is left, in a smaller size or not at all.
+  const int title_w = std::min(W - 4 * pad, c.text_width(Size::MEDIUM, k.title));
+  const int corner_w = k.corner.empty() ? 0 : std::max(0, W - 7 * pad - title_w);
+  detail::text_in(c, {2 * pad, 0, title_w, band_h}, Size::MEDIUM, band_text, Align::LEFT, k.title);
+  Size corner_size;
+  if (corner_w > 0 && detail::fit(c, k.corner, corner_w, band_h, Size::MEDIUM, corner_size) == k.corner)
+    detail::text_in(c, {W - 2 * pad - corner_w, 0, corner_w, band_h}, Size::MEDIUM, band_text, Align::RIGHT,
+                    k.corner);
 
-  const Box main{0, head_h + rule, W, H - head_h - rule};
-  int n = 0;
-  for (const auto &l : k.lines) n += !l.empty();
-  const int line_h = c.text_height(Size::MEDIUM) + pad;
-  // Hero (or, offline, the mountain) beside the lines on a wide screen, above
-  // them on a tall or square one, or when a long hero ("Probe") would only fit
-  // beside them in a smaller font.
-  const bool wide =
-      W * 10 >= H * 13 && (k.logo || c.text_width(Size::BIG, k.hero) + 4 * pad <= W * 3 / 5);
-  Box hero, rest;
-  if (wide) {
-    const int want = k.logo ? W / 2 : c.text_width(Size::BIG, k.hero) + 4 * pad;
+  // Progress: a bar along the bottom, under everything else.
+  const int bar_h = k.progress >= 0 ? std::max(4, 2 * pad) : 0;
+  if (bar_h > 0) {
+    const Box bar{pad, H - pad - bar_h, W - 2 * pad, bar_h};
+    c.box(bar, Ink::INK);
+    c.box({bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2}, Ink::PAPER);
+    const int done = (bar.w - 2) * std::clamp(k.progress, 0, 100) / 100;
+    if (done > 0) c.box({bar.x + 1, bar.y + 1, done, bar.h - 2}, Ink::INK);
+  }
+  const int bottom = bar_h > 0 ? bar_h + pad : 0;
+  const Box main{0, band_h, W, H - band_h - bottom};
+
+  // The hero beside the lines on a wide screen, above them on a tall or square
+  // one, or when a long hero ("Probe") would only fit beside them in a smaller font.
+  const bool wide = W * 10 >= H * 13 && c.text_width(Size::BIG, k.hero) + 4 * pad <= W * 3 / 5;
+  Box hero{0, 0, 0, 0}, rest;
+  if (k.hero.empty()) {
+    rest = {pad, main.y + pad, W - 2 * pad, main.h - 2 * pad};
+  } else if (wide) {
+    const int want = c.text_width(Size::BIG, k.hero) + 4 * pad;
     const int hw = std::clamp(want, W * 2 / 5, W * 3 / 5);
     hero = {pad, main.y + pad, hw - pad, main.h - 2 * pad};
-    rest = {hw + pad, main.y + pad, W - hw - 2 * pad, main.h - 2 * pad};
+    rest = {hw + 2 * pad, main.y + pad, W - hw - 3 * pad, main.h - 2 * pad};
   } else {
-    const int hh = k.logo ? main.h * 3 / 5 : std::min(c.text_height(Size::BIG) + 2 * pad, main.h * 3 / 5);
+    const int hh = std::min(c.text_height(Size::BIG) + 2 * pad, main.h * 3 / 5);
     hero = {pad, main.y + pad, W - 2 * pad, hh};
     rest = {pad, hero.y + hh + pad, W - 2 * pad, main.y + main.h - (hero.y + hh + 2 * pad)};
   }
   if (k.hero_alert) c.box(hero, Ink::ACCENT);
-  if (k.logo)
-    detail::logo(c, {hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad}, Ink::INK);
-  else
-    detail::text_in(c, {hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad}, Size::BIG,
+  detail::text_in(c, {hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad}, Size::BIG,
                   k.hero_alert ? Ink::PAPER : Ink::INK, Align::CENTER, k.hero);
 
-  // The lines, centred as a block in what is left.
-  const int rows = std::max(1, std::min(n, rest.h / std::max(1, line_h)));
-  int y = rest.y + (rest.h - rows * line_h) / 2;
+  // The lines, as a block centred in what is left; each in its own size, or
+  // smaller if it does not fit, and the block cut short if it is too tall.
+  int total = 0, rows = 0;
+  for (const auto &l : k.lines) {
+    if (l.text.empty()) continue;
+    const int h = c.text_height(l.size) + pad;
+    if (total + h > rest.h) break;
+    total += h;
+    rows++;
+  }
+  int y = rest.y + (rest.h - total) / 2;
   for (int i = 0, row = 0; i < 3 && row < rows; i++) {
-    if (k.lines[i].empty()) continue;
-    detail::text_in(c, {rest.x, y, rest.w, line_h}, Size::MEDIUM, i == 0 && k.hero_alert ? Ink::ACCENT : Ink::INK,
-                    wide ? Align::LEFT : Align::CENTER, k.lines[i]);
-    y += line_h;
+    const Line &l = k.lines[i];
+    if (l.text.empty()) continue;
+    const int h = c.text_height(l.size) + pad;
+    const Align a = wide && !k.hero.empty() ? Align::LEFT : Align::CENTER;
+    detail::text_in(c, {rest.x, y, rest.w, h}, l.size, l.ink, a, l.text);
+    y += h;
     row++;
   }
 }
 
 // When to redraw. An e-paper refresh takes seconds and flashes, so a change
-// that matters (mode, bit, alarm) is drawn as soon as it has held still for
-// `settle_ms` (the UDP state can flicker through a state for a moment), and
-// anything else, like the job clock, at most every `calm_ms`.
+// that matters (mode, bit, alarm, an override) is drawn as soon as it has held
+// still for `settle_ms` (the UDP state can flicker through a state for a
+// moment), and anything else, like the job clock, at most every `calm_ms`.
+// The first view settles too (the Z1's first status can lack the tool). At
+// boot, "offline" waits `boot_ms` for the network and the Z1, so the first
+// refresh shows the machine rather than an offline screen gone again seconds later.
 class Refresher {
  public:
-  Refresher(uint32_t settle_ms = 1500, uint32_t calm_ms = 300000) : settle_ms_(settle_ms), calm_ms_(calm_ms) {}
+  Refresher(uint32_t settle_ms = 1500, uint32_t calm_ms = 300000, uint32_t boot_ms = 20000)
+      : settle_ms_(settle_ms), calm_ms_(calm_ms), boot_ms_(boot_ms) {}
 
   static bool matters(const View &a, const View &b) {
-    return a.mode != b.mode || a.tool != b.tool || a.wanted != b.wanted || a.halt != b.halt;
+    return a.mode != b.mode || a.tool != b.tool || a.wanted != b.wanted || a.halt != b.halt ||
+           a.feed_pct != b.feed_pct || a.spindle_pct != b.spindle_pct;
   }
 
   bool due(const View &v, uint32_t now) {
-    if (!drawn_) return true;
-    if (v == shown_) {
+    if (drawn_ && v == shown_) {
       seen_ = false;
       return false;
     }
@@ -253,8 +419,9 @@ class Refresher {
       seen_since_ = now;
       seen_ = true;
     }
+    if (!drawn_ && v.mode == Mode::OFFLINE && now < boot_ms_) return false;
     if (now - seen_since_ < settle_ms_) return false;
-    return matters(shown_, v) || now - last_ >= calm_ms_;
+    return !drawn_ || matters(shown_, v) || now - last_ >= calm_ms_;
   }
 
   void drawn(const View &v, uint32_t now) {
@@ -267,7 +434,7 @@ class Refresher {
   const View &shown() const { return shown_; }
 
  private:
-  uint32_t settle_ms_, calm_ms_;
+  uint32_t settle_ms_, calm_ms_, boot_ms_;
   View shown_, seen_view_;
   uint32_t last_ = 0, seen_since_ = 0;
   bool drawn_ = false, seen_ = false;

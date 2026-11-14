@@ -30,6 +30,10 @@ z1:
     name: Tool length
   job_time:
     name: Job time
+  job_progress:
+    name: Job progress
+  time_left:
+    name: Time left
   online:
     name: Online
   tool_change:

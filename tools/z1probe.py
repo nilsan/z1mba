@@ -8,6 +8,8 @@ Standard library only, so it runs on any laptop next to the machine:
     python3 z1probe.py poll IP --polite       # connect, one '?', disconnect, every 4 s
     python3 z1probe.py second IP              # one connection attempt, report what the Z1 did
     python3 z1probe.py watch IP               # listen + polite poll together (the main test)
+    python3 z1probe.py send IP progress       # one console command, print the reply
+    python3 z1probe.py head IP /sd/gcodes/x.nc # the first packet of a file (its header), then cancel
 
 Add --log FILE to any command to also write JSON lines, one per event.
 
@@ -34,6 +36,10 @@ MAX_LEN = 8200
 
 CTRL_SINGLE = 0xA1
 CTRL_MULTI = 0xA2
+FILE_MD5 = 0xB1
+FILE_VIEW = 0xB2
+FILE_DATA = 0xB3
+FILE_CAN = 0xB5
 STATUS_RES = 0x81
 NORMAL_INFO = 0x90
 TYPE_NAMES = {
@@ -248,6 +254,97 @@ def _query(sock: socket.socket, plain: bool, wait: float, log: Log) -> str:
     return "accepted, data but no status" if got_any else "accepted, silent"
 
 
+# Console commands that only read. send refuses anything else, so a typo can
+# never move the machine or change a setting.
+READ_ONLY = ("progress", "cat", "ls", "pwd", "version", "time", "download", "md5sum")
+
+
+def send(host: str, port: int, command: str, wait: float, log: Log) -> list[str]:
+    """Send one console command (CTRL_MULTI) and collect the NORMAL_INFO text for `wait` s."""
+    if command.split()[0] not in READ_ONLY:
+        raise SystemExit(f"send: only read-only commands: {', '.join(READ_ONLY)}")
+    sock, how, dt = _connect(host, port, 4.0)
+    log("tcp", f"{how} in {dt * 1000:.0f} ms", outcome=how, ms=round(dt * 1000))
+    if not sock:
+        return []
+    parser = FrameParser()
+    lines: list[str] = []
+    text = ""
+    try:
+        sock.sendall(build_frame(CTRL_MULTI, command.encode() + b"\n"))
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            sock.settimeout(max(0.05, end - time.monotonic()))
+            try:
+                data = sock.recv(4096)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            for f in parser.feed(data):
+                payload = f.payload.decode("utf-8", "replace")
+                if f.ptype != NORMAL_INFO:
+                    log("frame", f"{f.name}: {payload[:120]!r}", ptype=f.ptype, crc_ok=f.crc_ok)
+                    continue
+                text += payload
+                *done, text = text.split("\n")
+                for line in done:
+                    line = line.rstrip("\r")
+                    lines.append(line)
+                    log("text", line)
+        if text:
+            lines.append(text)
+            log("text", text)
+    finally:
+        sock.close()
+    return lines
+
+
+def head(host: str, port: int, path: str, log: Log, wait: float = 5.0) -> bytes:
+    """The first data packet of a file on the Z1 (up to 8 KB), then cancel the transfer.
+
+    Makera's framed download, as the Carvera Community controller does it: send
+    `download <path>` (spaces as 0x01), get FILE_MD5, ask FILE_VIEW, get the
+    packet count, ask FILE_DATA 1, get it (4-byte sequence + data), FILE_CAN.
+    """
+    sock, how, dt = _connect(host, port, 4.0)
+    log("tcp", f"{how} in {dt * 1000:.0f} ms", outcome=how, ms=round(dt * 1000))
+    if not sock:
+        return b""
+    parser = FrameParser()
+    data = b""
+    try:
+        sock.sendall(build_frame(CTRL_MULTI, b"download " + path.replace(" ", "\x01").encode() + b"\n"))
+        end = time.monotonic() + wait
+        while time.monotonic() < end and not data:
+            sock.settimeout(max(0.05, end - time.monotonic()))
+            try:
+                chunk = sock.recv(16384)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            for f in parser.feed(chunk):
+                if f.ptype == FILE_MD5:
+                    log("frame", f"FILE_MD5 {f.payload.decode('ascii', 'replace')}")
+                    sock.sendall(build_frame(FILE_VIEW, b""))
+                elif f.ptype == FILE_VIEW:
+                    log("frame", f"FILE_VIEW {int.from_bytes(f.payload[:4], 'big')} packet(s)")
+                    sock.sendall(build_frame(FILE_DATA, (1).to_bytes(4, "big")))
+                elif f.ptype == FILE_DATA:
+                    data = f.payload[4:]
+                    log("frame", f"FILE_DATA #{int.from_bytes(f.payload[:4], 'big')}, {len(data)} bytes")
+                    break
+                else:
+                    log("frame", f"{f.name}: {f.payload[:120]!r}", ptype=f.ptype)
+    finally:
+        try:
+            sock.sendall(build_frame(FILE_CAN, b""))
+        finally:
+            sock.close()
+    return data
+
+
 def second(host: str, port: int, plain: bool, log: Log) -> str:
     sock, how, dt = _connect(host, port, 4.0)
     log("tcp", f"{how} in {dt * 1000:.0f} ms", outcome=how, ms=round(dt * 1000))
@@ -320,12 +417,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=MACHINE_PORT)
     p.add_argument("--plain", action="store_true")
 
+    p = sub.add_parser("send", help="one read-only console command, print the reply")
+    p.add_argument("host")
+    p.add_argument("command", nargs="+", help="e.g. progress, or cat /sd/gcodes/x.nc 40")
+    p.add_argument("--port", type=int, default=MACHINE_PORT)
+    p.add_argument("--wait", type=float, default=3.0, help="seconds to collect the reply")
+
+    p = sub.add_parser("head", help="the first packet of a file (its header), then cancel")
+    p.add_argument("host")
+    p.add_argument("path", help="e.g. /sd/gcodes/job.nc")
+    p.add_argument("--port", type=int, default=MACHINE_PORT)
+
     a = ap.parse_args(argv)
     log = Log(a.log)
     stop = threading.Event()
     try:
         if a.cmd == "listen":
             listen(log, stop, a.seconds)
+        elif a.cmd == "head":
+            sys.stdout.write(head(a.host, a.port, a.path, log).decode("utf-8", "replace") + "\n")
+        elif a.cmd == "send":
+            send(a.host, a.port, " ".join(a.command), a.wait, log)
         elif a.cmd == "second":
             second(a.host, a.port, a.plain, log)
         else:

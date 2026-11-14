@@ -90,7 +90,10 @@ static bool overlap(const Box &a, const Box &b) {
 static View view(Mode m, int tool, int wanted = -1, int minutes = -1, int halt = 0) {
   View v;
   v.mode = m;
-  v.state = m == Mode::TOOL_CHANGE ? State::TOOL : m == Mode::JOB ? State::RUN : State::IDLE;
+  v.state = m == Mode::TOOL_CHANGE ? State::TOOL
+            : m == Mode::JOB         ? State::RUN
+            : m == Mode::SLEEP       ? State::SLEEP
+                                     : State::IDLE;
   v.tool = tool;
   v.wanted = wanted;
   v.job_minutes = minutes;
@@ -98,15 +101,48 @@ static View view(Mode m, int tool, int wanted = -1, int minutes = -1, int halt =
   return v;
 }
 
+template<class F> static View with(View v, F f) {
+  f(v);
+  return v;
+}
+
 static const std::vector<std::pair<std::string, View>> &states() {
   static const std::vector<std::pair<std::string, View>> s = {
       {"offline", View{}},
+      {"asleep", view(Mode::SLEEP, -1)},
       {"idle", view(Mode::IDLE, 4)},
-      {"job", view(Mode::JOB, 4, -1, 25)},
-      {"tool-change", view(Mode::TOOL_CHANGE, 2, 4, 40)},
+      {"idle-after-job", with(view(Mode::IDLE, 4),
+                              [](View &v) {
+                                v.done_minutes = 107;
+                                v.since_clock = 14 * 60 + 32;
+                              })},
+      {"offline-since", with(View{}, [](View &v) { v.since_clock = 22 * 60 + 1; })},
+      {"job", with(view(Mode::JOB, 4, -1, 25), [](View &v) { v.rpm = 12000; })},
+      {"job-progress", with(view(Mode::JOB, 4, -1, 25),
+                            [](View &v) {
+                              v.progress = 40;
+                              v.left_minutes = 35;
+                              v.finish_clock = 15 * 60 + 10;
+                              v.rpm = 12000;
+                            })},
+      {"job-override", with(view(Mode::JOB, 4, -1, 95),
+                            [](View &v) {
+                              v.progress = 70;
+                              v.left_minutes = 40;
+                              v.finish_clock = 15 * 60 + 10;
+                              v.feed_pct = 150;
+                              v.spindle_pct = 90;
+                            })},
+      {"paused", with(view(Mode::PAUSED, 4, -1, 25), [](View &v) { v.state = State::HOLD; })},
+      {"tool-change", with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) { v.since_clock = 14 * 60 + 21; })},
       {"tool-change-measuring", view(Mode::TOOL_CHANGE, -1, 12, 40)},
       {"probe", view(Mode::TOOL_CHANGE, 4, 9999, 5)},
-      {"alarm", view(Mode::ALARM, 4, -1, 10, 2)},
+      {"done", with(view(Mode::DONE, 4),
+                    [](View &v) {
+                      v.done_minutes = 107;
+                      v.since_clock = 14 * 60 + 32;
+                    })},
+      {"alarm", view(Mode::ALARM, 4, -1, 10, 14)},
   };
   return s;
 }
@@ -121,27 +157,72 @@ static void test_tool_label() {
 
 static void test_compose() {
   Content c = compose(View{});
-  CHECK(c.logo && c.lines[0] == "Z1 offline" && c.hero.empty());
-
-  c = compose(view(Mode::TOOL_CHANGE, 2, 4, 40));
-  CHECK(c.title == "Tool change" && c.hero == "T4" && c.hero_alert);
-  CHECK(c.lines[0] == "Load this bit" && c.lines[1] == "Out: T2");
-  CHECK(c.corner == "40 min");
-
-  c = compose(view(Mode::TOOL_CHANGE, -1, 4));
-  CHECK(c.hero == "T4" && c.lines[1] == "Measuring" && c.corner.empty());
-
-  c = compose(view(Mode::TOOL_CHANGE, 2, -1));  // wanted not known yet
-  CHECK(c.hero == "-" && c.lines[0] == "Load the next bit");
+  CHECK(c.lines[0].text == "Z1 offline" && c.lines[1].text.empty() && c.hero.empty() && c.band == Band::CALM);
+  c = compose(with(View{}, [](View &v) { v.since_clock = 22 * 60 + 1; }));
+  CHECK(c.lines[1].text == "since 22:01");
+  c = compose(with(view(Mode::SLEEP, -1), [](View &v) { v.since_clock = 23 * 60; }));
+  CHECK(c.lines[0].text == "Z1 asleep" && c.lines[1].text == "since 23:00");
 
   c = compose(view(Mode::IDLE, 4));
-  CHECK(c.title == "Idle" && c.hero == "T4" && !c.hero_alert);
+  CHECK(c.title == "Idle" && c.hero == "T4" && !c.hero_alert && c.band == Band::CALM);
+  CHECK(c.lines[0].text == "Ready" && c.lines[1].text.empty());
+  c = compose(with(view(Mode::IDLE, 4), [](View &v) {
+    v.done_minutes = 107;
+    v.since_clock = 14 * 60 + 32;
+  }));
+  CHECK(c.lines[1].text == "last job 1h 47" && c.lines[2].text == "ended 14:32");
 
+  // Tool change: red band, the bit to load on red, what comes out.
+  c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) { v.since_clock = 14 * 60 + 5; }));
+  CHECK(c.band == Band::ACT && c.title == "Tool change" && c.hero == "T4" && c.hero_alert);
+  CHECK(c.lines[0].text == "Remove T2" && c.lines[1].text == "insert T4" && c.corner == "since 14:05");
+  c = compose(view(Mode::TOOL_CHANGE, 2, 4, 40));
+  CHECK(c.corner == "40 min");  // no clock
+  c = compose(view(Mode::TOOL_CHANGE, -1, 4));
+  CHECK(c.hero == "T4" && c.lines[0].text == "Measuring" && c.corner.empty());
+  c = compose(view(Mode::TOOL_CHANGE, 2, -1));  // wanted not known yet
+  CHECK(c.hero == "?" && c.lines[1].text == "insert the next bit");
+
+  // A job: black band, the clock in the corner, what is useful beside the bit.
   c = compose(view(Mode::JOB, -1, -1, 0));
-  CHECK(c.title == "Running" && c.lines[0] == "No bit" && c.corner == "0 min");
+  CHECK(c.band == Band::BUSY && c.title == "Running" && c.hero == "-" && c.corner == "0 min");
+  CHECK(c.lines[0].text.empty() && c.progress == -1);
+  c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) { v.rpm = 12000; }));
+  CHECK(c.lines[0].text == "12000 rpm" && c.lines[0].size == Size::MEDIUM);
+  c = compose(with(view(Mode::JOB, 4, -1, 65), [](View &v) {
+    v.progress = 40;
+    v.left_minutes = 35;
+    v.finish_clock = 15 * 60 + 10;
+    v.rpm = 12000;
+  }));
+  CHECK(c.corner == "1h 05" && c.progress == 40);
+  CHECK(c.lines[0].text == "35 min left" && c.lines[1].text == "done about 15:10" && c.lines[2].text == "12000 rpm");
+  c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) {
+    v.feed_pct = 150;
+    v.rpm = 12000;
+  }));
+  CHECK(c.lines[0].text == "Feed override 150%" && c.lines[0].ink == Ink::ACCENT && c.lines[1].text == "12000 rpm");
+  c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) {
+    v.left_minutes = 40;
+    v.finish_clock = 15 * 60;
+    v.feed_pct = 150;
+    v.spindle_pct = 90;
+  }));
+  CHECK(c.lines[0].text == "40 min left" && c.lines[1].text == "Feed override 150%" &&
+        c.lines[2].text == "Spindle override 90%");  // the warnings before the finish time
+
+  c = compose(with(view(Mode::PAUSED, 4, -1, 25), [](View &v) { v.state = State::HOLD; }));
+  CHECK(c.band == Band::ACT && c.title == "Hold" && c.lines[0].ink == Ink::ACCENT);
+
+  c = compose(with(view(Mode::DONE, 4), [](View &v) {
+    v.done_minutes = 47;
+    v.since_clock = 14 * 60 + 32;
+  }));
+  CHECK(c.title == "Job done" && c.corner == "14:32" && c.lines[0].text == "took 47 min");
+  CHECK(compose(with(view(Mode::DONE, 4), [](View &v) { v.stopped = true; })).title == "Job stopped");
 
   c = compose(view(Mode::ALARM, 4, -1, -1, 1));
-  CHECK(c.hero == "!" && c.hero_alert && c.lines[0] == "Stopped by hand");
+  CHECK(c.band == Band::ACT && c.hero == "!" && c.hero_alert && c.lines[0].text == "Stopped by hand");
 }
 
 static Status status(const char *text) {
@@ -164,6 +245,15 @@ static void test_make_view() {
   v = make_view(t, 40);
   CHECK(v.mode == Mode::JOB && v.job_minutes == 10);
   CHECK(make_view(t, 40, 1).job_minutes == 12);
+  CHECK(make_view(t, 40).progress == -1);  // 58 % at the first reading: a short file
+
+  // A long file: progress, and the time left rounded up to the step.
+  Tracker l;
+  l.on_status(0, status("<Run|T:4,1.4,-1|P:7,1,5>"));
+  l.on_status(1, status("<Run|T:4,1.4,-1|P:7,6,605>"));  // 120 s per %, 94 % left = 188 min
+  v = make_view(l, 2);
+  CHECK(v.progress == 6 && v.left_minutes == 190);
+  CHECK(make_view(l, 2, 1).left_minutes == 188);
 
   t.on_status(50, status("<Tool|T:4,1.423,2|P:0,60,800>"));
   v = make_view(t, 60);
@@ -172,16 +262,109 @@ static void test_make_view() {
   v = make_view(t, 80);
   CHECK(v.mode == Mode::TOOL_CHANGE && v.tool == -1 && v.wanted == 2);
 
+  // As in the tool-change run: the Z1 names T2 while still running, then
+  // stops; after the button it runs again with -1 while measuring; then T2.
+  Tracker r;
+  r.on_status(0, status("<Run|T:4,1.423,-1|P:7,58,9>"));
+  CHECK(make_view(r, 1).mode == Mode::JOB);
+  r.on_status(2, status("<Run|T:4,1.423,2|P:7,58,10>"));
+  v = make_view(r, 3);
+  CHECK(v.mode == Mode::TOOL_CHANGE && v.wanted == 2 && v.tool == 4);  // before it stops
+  r.on_status(4, status("<Tool|T:4,1.423,2|P:7,58,16>"));
+  CHECK(make_view(r, 5).wanted == 2 && !Refresher::matters(v, make_view(r, 5)));  // no redraw for it
+  r.on_status(6, status("<Run|T:-1,1.423,2|P:7,58,20>"));
+  v = make_view(r, 7);
+  CHECK(v.mode == Mode::TOOL_CHANGE && v.tool == -1 && v.wanted == 2);  // measuring
+  CHECK(compose(v).lines[0].text == "Measuring");
+  r.on_status(8, status("<Run|T:2,1.380,2|P:7,58,28>"));
+  v = make_view(r, 9);
+  CHECK(v.mode == Mode::JOB && v.tool == 2);
+  // The wanted field is never reset: a later job with a bit in the spindle is a job.
+  r.on_status(10, status("<Idle|T:2,1.380,2>"));
+  CHECK(make_view(r, 11).mode == Mode::IDLE);
+
   t.on_status(90, status("<Alarm|T:2,1.1,2|P:0,60,800|H:1>"));
   CHECK(make_view(t, 100).mode == Mode::ALARM && make_view(t, 100).halt == 1);
+
+  // Hold, sleep, and what the job reports: rpm and overrides.
+  Tracker h;
+  h.on_status(0, status("<Hold|T:4,1.4,-1|P:7,10,60|F:0.0,800.0,150.0|S:11980.0,12000.0,90.0,0>"));
+  v = make_view(h, 1);
+  CHECK(v.mode == Mode::PAUSED && v.rpm == 12000 && v.feed_pct == 150 && v.spindle_pct == 90);
+  h.on_status(2, status("<Sleep|T:4,1.4,-1>"));
+  CHECK(make_view(h, 3).mode == Mode::SLEEP && make_view(h, 3).rpm == -1);
+}
+
+static void test_journal() {
+  // A job runs, has a tool change, ends: done, with how long it took and when.
+  Tracker t;
+  Journal j;
+  const int32_t clock = 14 * 3600;  // 14:00:00
+  t.on_status(0, status("<Run|T:4,1.4,-1|P:7,1,100>"));
+  CHECK(j.observe(t, 0, clock).mode == Mode::JOB);
+  t.on_status(1000, status("<Tool|T:4,1.4,2|P:7,30,1500>"));
+  View v = j.observe(t, 1000, clock + 25 * 60);
+  CHECK(v.mode == Mode::TOOL_CHANGE && v.since_clock == 14 * 60 + 25);
+  v = j.observe(t, 61000, clock + 26 * 60);  // still waiting: the start time stays
+  CHECK(v.since_clock == 14 * 60 + 25);
+  t.on_status(62000, status("<Run|T:2,1.4,2|P:7,40,1530>"));
+  CHECK(j.observe(t, 62000, clock + 27 * 60).mode == Mode::JOB);
+  t.on_status(63000, status("<Run|T:2,1.4,2|P:7,99,2830>"));
+  j.observe(t, 63000, clock + 48 * 60);
+  t.on_status(64000, status("<Idle|T:2,1.4,2>"));
+  v = j.observe(t, 64000, clock + 49 * 60);
+  CHECK(v.mode == Mode::DONE && v.done_minutes == 47 && v.since_clock == 14 * 60 + 49 && !v.stopped);
+  CHECK(compose(v).title == "Job done");
+  // Done stays until the next job, or for 12 hours; then idle, with the last job.
+  CHECK(j.observe(t, 64000 + 3600000, clock + 2 * 3600).mode == Mode::DONE);
+  v = j.observe(t, 64000 + 12 * 3600000u, -1);
+  CHECK(v.mode == Mode::IDLE && v.done_minutes == 47 && v.since_clock == 14 * 60 + 49);
+  CHECK(j.observe(t, 64000 + 25 * 3600000u, -1).since_clock == -1);  // a day on: no clock time
+
+  // The time of day the job should end, rounded up to the step.
+  Tracker l;
+  Journal jl;
+  l.on_status(0, status("<Run|T:4,1.4,-1|P:7,1,5>"));
+  jl.observe(l, 0, clock);
+  l.on_status(1, status("<Run|T:4,1.4,-1|P:7,6,605>"));  // 188 min left -> 190
+  v = jl.observe(l, 1, clock + 3 * 60);
+  CHECK(v.left_minutes == 190 && v.finish_clock == (14 * 60 + 3 + 190 + 4) / 5 * 5);
+  CHECK(jl.observe(l, 2, -1).finish_clock == -1);  // no clock, no finish time
+
+  // An alarm ends the job: "stopped", and the next job starts clean.
+  Tracker a;
+  Journal ja;
+  a.on_status(0, status("<Run|T:4,1.4,-1|P:7,10,60>"));
+  ja.observe(a, 0, -1);
+  a.on_status(1, status("<Alarm|T:4,1.4,-1|P:7,10,61|H:11>"));
+  CHECK(ja.observe(a, 1, -1).mode == Mode::ALARM);
+  a.on_status(2, status("<Idle|T:4,1.4,-1>"));
+  v = ja.observe(a, 2, -1);
+  CHECK(v.mode == Mode::DONE && v.stopped && v.since_clock == -1);
+  a.on_status(3, status("<Run|T:4,1.4,-1|P:7,10,6>"));
+  ja.observe(a, 3, -1);
+  a.on_status(4, status("<Idle|T:4,1.4,-1>"));
+  CHECK(!ja.observe(a, 4, -1).stopped);
+
+  // The Z1 going away is not the end of the job.
+  Tracker o;
+  Journal jo;
+  o.on_status(0, status("<Run|T:4,1.4,-1|P:7,10,60>"));
+  jo.observe(o, 0, -1);
+  for (int i = 0; i < 3; i++) o.on_poll_failed(1000);
+  v = jo.observe(o, 600000, 22 * 3600 + 60);
+  CHECK(v.mode == Mode::OFFLINE && v.since_clock == 22 * 60 + 1);  // and since when
+  o.on_status(600001, status("<Run|T:4,1.4,-1|P:7,12,70>"));
+  CHECK(jo.observe(o, 600001, 22 * 3600 + 120).mode == Mode::JOB);  // back, still the same job
 }
 
 static void test_refresher() {
   Refresher r(1500, 300000);
   const View idle = view(Mode::IDLE, 4);
-  CHECK(r.due(idle, 0));  // the first view is always drawn
-  r.drawn(idle, 0);
-  CHECK(!r.due(idle, 100));
+  CHECK(!r.due(idle, 0));  // the first view settles like any change
+  CHECK(r.due(idle, 1500));
+  r.drawn(idle, 1500);
+  CHECK(!r.due(idle, 1600));
 
   // A tool change is drawn once it has held for the settle time.
   const View change = view(Mode::TOOL_CHANGE, 4, 2);
@@ -202,6 +385,17 @@ static void test_refresher() {
   CHECK(!r.due(view(Mode::JOB, 4, -1, 5), 10000));
   CHECK(!r.due(view(Mode::JOB, 4, -1, 5), 300000));
   CHECK(r.due(view(Mode::JOB, 4, -1, 5), 305500));
+
+  // At boot, offline waits for the network; the machine's state does not.
+  Refresher b(1500, 300000, 20000);
+  CHECK(!b.due(View{}, 0));
+  CHECK(!b.due(View{}, 19999));
+  CHECK(b.due(View{}, 20000));  // after the boot wait (settled long ago)
+  Refresher b2(1500, 300000, 20000);
+  CHECK(!b2.due(View{}, 4000));
+  CHECK(!b2.due(view(Mode::IDLE, -1), 4100));  // the Z1's first status, no tool yet
+  CHECK(!b2.due(idle, 4700));                  // the tool a moment later
+  CHECK(b2.due(idle, 6200));                   // one draw, with the tool
 
   // millis() wrapping round does not stall it.
   Refresher w(1500, 300000);
@@ -239,12 +433,13 @@ static void test_layout(const Preset &p, const char *svg_dir) {
       CHECK(hero != nullptr);
       if (hero && k.hero.size() <= 3) CHECK(hero->size == Size::BIG);  // "T12" fits big everywhere
     }
-    CHECK(k.lines[0].empty() || c.find(k.lines[0]) != nullptr);
-    if (k.logo) {
-      int columns = 0;
-      for (const auto &o : c.ops) columns += o.kind == 'v';
-      CHECK(columns >= std::min(p.w, p.h) / 2);
+    for (const std::string &want : {k.title, k.lines[0].text}) {
+      if (!want.empty() && c.find(want) == nullptr) {
+        std::printf("  %s %s: '%s' is not shown in full\n", p.name.c_str(), name.c_str(), want.c_str());
+        ok = false;
+      }
     }
+    CHECK(ok);
     if (svg_dir) {
       std::ofstream(std::string(svg_dir) + "/" + p.name + "-" + name + ".svg") << c.svg();
     }
@@ -273,6 +468,7 @@ int main(int argc, char **argv) {
   test_tool_label();
   test_compose();
   test_make_view();
+  test_journal();
   test_refresher();
   for (const auto &p : presets) test_layout(p, svg_dir);
   std::printf("%zu screen size(s)\n", presets.size());

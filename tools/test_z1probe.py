@@ -170,3 +170,63 @@ class NetworkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeConsole:
+    """Localhost stand-in for the console: answers commands and the framed download."""
+
+    FILE = b";@MKR|BEGIN\n;@MKR|TOOL|number=1|name=3.175*12 - FACING\n;@MKR|END\nG21\n"
+
+    def __init__(self) -> None:
+        self.srv = socket.create_server(("127.0.0.1", 0))
+        self.port = self.srv.getsockname()[1]
+        self.got: list[tuple[int, bytes]] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        c, _ = self.srv.accept()
+        parser = zp.FrameParser()
+        while True:
+            data = c.recv(4096)
+            if not data:
+                c.close()
+                return
+            for f in parser.feed(data):
+                self.got.append((f.ptype, f.payload))
+                if f.ptype == zp.CTRL_MULTI and f.payload.startswith(b"version"):
+                    c.sendall(zp.build_frame(zp.NORMAL_INFO, b"version = 1.1.3\r\n"))
+                elif f.ptype == zp.CTRL_MULTI and f.payload.startswith(b"download "):
+                    c.sendall(zp.build_frame(zp.FILE_MD5, b"b66caa6121c39f971ff5d97b5158b57e"))
+                elif f.ptype == zp.FILE_VIEW:
+                    c.sendall(zp.build_frame(zp.FILE_VIEW, (3).to_bytes(4, "big")))
+                elif f.ptype == zp.FILE_DATA:
+                    c.sendall(zp.build_frame(zp.FILE_DATA, f.payload[:4] + self.FILE))
+
+    def close(self) -> None:
+        self.srv.close()
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_send_collects_the_reply(self) -> None:
+        z = FakeConsole()
+        try:
+            self.assertEqual(zp.send("127.0.0.1", z.port, "version", 1.0, Quiet()), ["version = 1.1.3"])
+        finally:
+            z.close()
+
+    def test_send_refuses_commands_that_act(self) -> None:
+        for cmd in ("play /sd/gcodes/x.nc", "G0 X10", "config-set sd x 1", "rm /sd/x"):
+            with self.assertRaises(SystemExit):
+                zp.send("127.0.0.1", 1, cmd, 0.1, Quiet())
+
+    def test_head_reads_the_first_packet_then_cancels(self) -> None:
+        z = FakeConsole()
+        try:
+            data = zp.head("127.0.0.1", z.port, "/sd/gcodes/my job.nc", Quiet(), wait=2.0)
+        finally:
+            z.close()
+        self.assertEqual(data, FakeConsole.FILE)
+        types = [t for t, _ in z.got]
+        self.assertEqual(types[:3], [zp.CTRL_MULTI, zp.FILE_VIEW, zp.FILE_DATA])
+        self.assertEqual(z.got[0][1], b"download /sd/gcodes/my\x01job.nc\n")  # spaces as 0x01
+        self.assertEqual(z.got[2][1], (1).to_bytes(4, "big"))  # only packet 1

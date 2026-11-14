@@ -7,3 +7,4 @@ __pycache__/
 runs/
 # Machine-specific config, see README "Your machine".
 *.local.yaml
+*.tmp.md

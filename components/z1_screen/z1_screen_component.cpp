@@ -8,9 +8,9 @@ namespace z1_screen {
 
 static const char *const TAG = "z1_screen";
 
-// A redraw the display never got to (it was still busy with the last one)
-// is asked for again after this long.
-static const uint32_t REQUEST_TIMEOUT_MS = 60000;
+// A redraw the display never got to is asked for again after this long. With
+// a busy check (e-paper) that should not happen; without one it is the retry.
+static const uint32_t REQUEST_TIMEOUT_MS = 10000;
 
 namespace {
 
@@ -61,8 +61,11 @@ void Z1Screen::loop() {
   this->last_check_ = now;
   if (this->requested_ && now - this->requested_at_ < REQUEST_TIMEOUT_MS) return;
 
-  const ::z1lib::View v = ::z1lib::make_view(this->z1_->tracker(), now, this->minute_step_);
+  // Every check, not only when drawing: the journal notices a job ending.
+  const ::z1lib::View v = this->journal_.observe(this->z1_->tracker(), now, this->clock_seconds_(), this->minute_step_);
+  this->current_ = v;
   if (!this->refresher_.due(v, now)) return;
+  if (this->busy_ && this->busy_()) return;  // ask again once it is done
   this->next_ = v;
   this->requested_ = true;
   this->requested_at_ = now;
@@ -73,13 +76,19 @@ void Z1Screen::draw_(display::Display &it) {
   // Draws what loop() asked for, or the current view when the display redraws
   // by itself (at boot).
   const uint32_t now = millis();
-  const ::z1lib::View v =
-      this->requested_ ? this->next_ : ::z1lib::make_view(this->z1_->tracker(), now, this->minute_step_);
+  const ::z1lib::View v = this->requested_ ? this->next_ : this->current_;
   Canvas c{it, this->fonts_};
   ::z1lib::draw(c, ::z1lib::compose(v));
   this->refresher_.drawn(v, now);
   this->requested_ = false;
   ESP_LOGD(TAG, "Drew %dx%d", it.get_width(), it.get_height());
+}
+
+int32_t Z1Screen::clock_seconds_() const {
+  if (this->clock_ == nullptr) return -1;
+  const ESPTime t = this->clock_->now();
+  if (!t.is_valid()) return -1;
+  return t.hour * 3600 + t.minute * 60 + t.second;
 }
 
 void Z1Screen::dump_config() {

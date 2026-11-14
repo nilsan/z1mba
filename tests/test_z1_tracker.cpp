@@ -106,6 +106,32 @@ static void test_newer_source_wins() {
   CHECK(t.state(4000) == State::RUN);
 }
 
+static void test_progress_and_eta() {
+  // A short file: the first reading is already high, so no progress or ETA.
+  Tracker s;
+  s.on_status(0, status("<Run|T:4,1.4,-1|P:7,79,9>"));
+  CHECK(s.job_progress(0) == -1 && s.job_eta_seconds(0) == -1);
+  s.on_status(1000, status("<Run|T:4,1.4,-1|P:7,95,300>"));
+  CHECK(s.job_progress(1000) == -1);
+
+  // A long file: starts low, the rate is measured from the first reading.
+  Tracker t;
+  t.on_status(0, status("<Run|T:4,1.4,-1|P:7,1,5>"));
+  CHECK(t.job_progress(0) == 1);
+  CHECK(t.job_eta_seconds(0) == -1);  // not enough to go on yet
+  t.on_status(1000, status("<Run|T:4,1.4,-1|P:7,6,605>"));  // 5 % in 600 s
+  CHECK(t.job_progress(1000) == 6);
+  CHECK(t.job_eta_seconds(1000) == 94 * 600 / 5);  // 94 % left at 120 s per %
+  t.on_status(2000, status("<Run|T:4,1.4,-1|P:7,100,9000>"));
+  CHECK(t.job_eta_seconds(2000) == 0);
+
+  // The job ends; the next one starts over.
+  t.on_status(3000, status("<Idle|T:4,1.4,-1>"));
+  CHECK(t.job_progress(3000) == -1);
+  t.on_status(4000, status("<Run|T:4,1.4,-1|P:7,80,3>"));
+  CHECK(t.job_progress(4000) == -1);  // and this one is short
+}
+
 static void test_wraparound() {
   Tracker t;
   const uint32_t near_wrap = 0xFFFFFF00u;
@@ -176,6 +202,7 @@ int main(int argc, char **argv) {
   test_announcements_alone_keep_online();
   test_pending_tool_rules();
   test_newer_source_wins();
+  test_progress_and_eta();
   test_wraparound();
   test_replay_studio_session(argc > 1 ? argv[1] : "tests/fixtures/studio-session.txt");
   DONE("z1_tracker");

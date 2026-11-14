@@ -57,6 +57,7 @@ Optional: see [Without Home Assistant](#without-home-assistant).
 | Tool / Next tool | the bit in the spindle; the bit the machine wants (empty when none is pending) |
 | Tool change | on while the machine waits for the front button |
 | Job active, Job time | a file is loaded; seconds of machining (the clock stops at a tool change) |
+| Job progress, Time left | on a long job only (see [Screen](#screen)) |
 | Alarm, Alarm reason | e.g. Cover open, Emergency stop |
 | Online, Machine IP, Tool length, WiFi signal | diagnostics |
 
@@ -75,24 +76,56 @@ No wiring to the Z1 is needed.
 ## Screen
 
 E-paper suits the job: the picture only has to change when the machine does, it is
-readable in any light, and it keeps the last picture without power. At a tool change it
-shows the bit to load in white on red, the bit coming out, and the job clock; otherwise
-the bit in the spindle, an alarm and its reason, or the mountain while the Z1 is off.
+readable in any light, and it keeps the last picture without power.
+
+The screen is made to be read from across the room. The band at the top says what the
+machine is doing by its colour alone: white when idle, black when it is running or has
+just finished, red when it needs you (a tool change, a hold or pause, an alarm). Under it
+the bit is the big text, and beside it what is useful in that state:
+
+| State | Band | Beside the bit |
+|---|---|---|
+| Idle | white | "Ready"; the last job, how long and when it ended |
+| Running | black, job clock (the whole job's cutting time) | time left and "done about 15:10" for the whole job, spindle rpm; a feed or spindle override other than 100 % in red; a progress bar |
+| Tool change | red, "since 14:21" | the bit to load in white on red; "Remove T4", "insert T2", "press the button"; then "Measuring" |
+| Hold, Paused | red | "Job paused" in red, "resume on the Z1" |
+| Job done | black, the time it ended | "took 1h 47" (for 12 hours, or until the next job) |
+| Alarm | red | "!" on red, the reason |
+| Offline, asleep | white | "Z1 offline" or "Z1 asleep", and since when |
+
+Clock times come from the network (SNTP) and only change with the state, so they never
+cost a refresh of their own. `tests/run.sh` with `Z1_SVG=dir` writes a picture of every
+state at every size tested.
 
 z1mba is built and tested with one screen: the WeAct 2.9" black/white/red e-paper
 (296x128), preset `screens/weact-2.9in-3c.yaml`. The layout is worked out from the
 display's width and height (the big bit number beside the details on a wide screen, above
 them on a tall or square one), and the native tests also draw it at a few other e-paper
 sizes. Another screen should therefore mostly be a matter of copying the preset and
-changing the `model` (any model of ESPHome's `epaper_spi` display), the size and the font
-sizes; `tests/run.sh` then draws every state at that size and fails if anything runs off
+changing the platform to `epaper_spi` and the `model` (any model of ESPHome's `epaper_spi`
+display), the size and the font sizes; `tests/run.sh` then draws every state at that size and fails if anything runs off
 the edge or overlaps. Untested on real hardware, though: contributions welcome.
 
 Pins are substitutions in the board package (`screen_clk`, `screen_mosi`, `screen_cs`,
 `screen_dc`, `screen_reset`, `screen_busy`). Override them in your own config, or leave
 the `screen:` line out to run without a screen.
 
-The screen redraws only when what it shows changes. A new bit, mode or alarm is drawn
+The WeAct three-colour panel takes 19.5 s to refresh with ESPHome's own driver. The preset
+uses `z1_epaper` instead (`components/z1_epaper`): the same driver, but before each
+refresh it tells the panel's controller that it is hot, which makes it use its shortest
+drive waveform. That brings a refresh down to 5.5 s, red included, for a white that is
+slightly less white. `fast_refresh: false` on the display gives the normal refresh. No
+three-colour panel can redraw only part of the screen, so it still flashes; a
+black-and-white panel would refresh in under a second, without the red.
+
+The time left and the progress bar are for long jobs. The Z1 only says how much of the file
+Studio has sent it, which follows the cutting on a long file but not a short one, so the
+time left appears once the job has run a couple of minutes, and not at all on a short
+file. The tool change screen comes up as soon as the Z1 names the next bit, a few
+seconds before it stops for it, and stays through the measuring.
+
+At boot the screen waits up to 20 s for the network and the Z1, so the first picture is
+the machine rather than "offline". After that it redraws only when what it shows changes. A new bit, mode or alarm is drawn
 once it has held for 1.5 s, and the job clock (in 5-minute steps) at most every 5 minutes,
 so a long job costs a refresh every few minutes rather than a constant flicker. The
 `z1_screen:` options `settle`, `calm_refresh` and `minute_step` change this.
@@ -166,7 +199,7 @@ esphome run z1mba-host.yaml
   writes JSON lines. `runs/` is ignored by git: raw logs name your machine and your LAN.
 - `tools/make_fixture.py`: turn a probe log into an anonymised replay file for the C++
   tests. Machine names become `Makera_Z1_000000`, addresses `192.168.1.50` and up.
-- `tools/make_logo.py`: the logo SVGs and the screen's skyline (`components/z1/z1_logo.h`)
+- `tools/make_logo.py`: the logo SVGs
   from a hand trace of the photo.
 - `tools/screen_presets.py`: lists the screen presets for the layout test.
 - `gcode/`: air-only test jobs (no spindle, Z at the machine's clearance height), one with
@@ -180,9 +213,9 @@ components/z1/           ESPHome external component
   z1_tracker.h           merges UDP + TCP, decides when to poll    (plain C++)
   z1_client.h            non-blocking UDP listener and TCP query   (POSIX sockets)
   z1_screen.h            what the screen says, the layout for any size, when to redraw  (plain C++)
-  z1_logo.h              the skyline, generated by tools/make_logo.py
   z1_component.*         ESPHome glue: loop(), entities
 components/z1_screen/    ESPHome glue: draws z1_screen.h on any ESPHome display
+components/z1_epaper/    epaper_spi's WeAct 2.9" driver with a fast refresh (5.5 s, not 19.5 s)
 packages/                board, core, wifi, home-assistant, web, screen
 screens/                 the e-paper preset (WeAct 2.9")
 tests/                   native C++ tests; fixtures/ are real sessions, anonymised and replayed

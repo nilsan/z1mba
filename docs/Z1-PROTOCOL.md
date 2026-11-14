@@ -65,9 +65,34 @@ physical bit measured 1.423, 1.380 and 1.379 mm.
 - Several clients can poll at once, so z1mba and the ha-makera-z1 integration can both poll
   without locking out Studio.
 
+## Console commands (firmware 1.1.3)
+
+Sent as a `CTRL_MULTI` (0xA2) frame with the command line and a newline; the reply comes
+back as `NORMAL_INFO` (0x90) text, or `LOAD_INFO` (0x83) + `LOAD_FINISH` (0x84) for
+listings. `tools/z1probe.py send IP <command>` tries one (read-only commands only).
+
+| Command | Result |
+|---|---|
+| `version` | `version = 1.1.3.0.1.13` |
+| `ls /sd/gcodes`, `ls -s ...` | the files, with size and date (`LOAD_INFO`) |
+| `md5sum <file>` | the file's MD5 |
+| `cat <file> [lines]` | `File not found` for every file, even ones `ls` lists |
+| `progress` | `error:Unsupported command - progress` |
+| `download <file>` | no answer at all; the public firmware's `download_command` is empty |
+
+So a client cannot read a job file, its `;@MKR` header (tool names, estimated time)
+included, or learn which file is running. `tools/z1probe.py head` does Makera's framed
+download (as the Carvera Community controller does) for when a firmware supports it.
+
+## Progress
+
+`P:lines,percent,seconds` comes from the job Studio streams to the Z1: `percent` is the
+bytes received out of the file size (`played_cnt` in the firmware), and the Z1 buffers up
+to 224 lines ahead. On a short file it is high from the first second; on a long one it
+follows the cutting. The job clock stops while the Z1 waits in `Tool`.
+
 ## Not tested yet
 
-- Alarm states and the `H:` field, pause/hold, a job that runs for minutes.
-- `progress` (file name, remaining time) while Studio is connected.
-- Reading the job file from the Z1 (FILE_* frames) to get the tool-change plan.
+- Alarm states and the `H:` field, pause/hold, a job that runs for minutes (and how well
+  the time left from `percent` holds up on one).
 - Firmware versions other than 1.1.3.
