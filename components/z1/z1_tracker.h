@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 
+#include "z1_job.h"
 #include "z1_proto.h"
 
 namespace z1lib {
@@ -75,9 +76,9 @@ class Tracker {
     const bool back = !have_status_ || fails_ >= cfg_.fails_offline;
     if (st.has_job && (back || !status_.has_job)) {
       job_epoch_++;
-      job_lines_ = 0;
+      plan_.clear();
     }
-    if (!st.has_job) job_lines_ = 0;
+    if (!st.has_job) plan_.clear();
     track_progress_(st);
     status_ = st;
     have_status_ = true;
@@ -149,16 +150,44 @@ class Tracker {
   bool job_active(uint32_t now) const { return online(now) && have_status_ && status_.has_job; }
   uint32_t job_seconds(uint32_t now) const { return job_active(now) ? status_.job_seconds : 0; }
   int job_percent(uint32_t now) const { return job_active(now) ? status_.job_percent : 0; }
-  // The job file's line count, from the component's JobFileClient. Each job
-  // (and each return after being offline) has a new epoch; a count only lands
-  // in the epoch it was asked for, so a late answer can't stick to the next job.
+  // What the job file says (lines, bits, tool changes), from the component's
+  // JobFileClient. Each job (and each return after being offline) has a new
+  // epoch; a plan only lands in the epoch it was asked for, so a late answer
+  // can't stick to the next job.
   uint32_t job_epoch() const { return job_epoch_; }
-  bool job_lines_wanted(uint32_t now) const { return job_active(now) && job_lines_ == 0; }
-  void set_job_lines(uint32_t epoch, uint32_t lines) {
-    if (epoch == job_epoch_ && have_status_ && status_.has_job) job_lines_ = lines;
+  bool job_plan_wanted(uint32_t now) const { return job_active(now) && plan_.lines == 0; }
+  void set_job_plan(uint32_t epoch, JobPlan plan) {
+    if (epoch == job_epoch_ && have_status_ && status_.has_job) plan_ = std::move(plan);
   }
-  uint32_t job_lines() const { return job_lines_; }
+  const JobPlan &job_plan() const { return plan_; }
+  uint32_t job_lines() const { return plan_.lines; }
   uint32_t job_line(uint32_t now) const { return job_active(now) ? status_.job_line : 0; }
+
+  // What the job file's tool table says about a bit, or nullptr.
+  const ToolInfo *tool_info(int number) const { return number < 0 ? nullptr : plan_.tool(number); }
+
+  // The next tool change of the job: the first M6 after the line the job is on
+  // that asks for another bit than the one in the spindle. tool -1: none
+  // (no plan, or no more changes). seconds -1: not known yet (the rate is
+  // taken from the job so far, like the time left).
+  struct NextChange {
+    int tool = -1;
+    int seconds = -1;
+  };
+  NextChange next_change(uint32_t now) const {
+    NextChange n;
+    if (!job_active(now) || plan_.lines == 0) return n;
+    const uint32_t line = status_.job_line;
+    const int in = tool(now);
+    for (const auto &c : plan_.changes) {
+      if (c.line <= line || c.tool == in) continue;
+      n.tool = c.tool;
+      if (line > 0 && status_.job_seconds >= ETA_LINES_MIN_SECONDS)
+        n.seconds = static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (c.line - line) / line);
+      break;
+    }
+    return n;
+  }
 
   // How far the job is, 0-100, or -1 when that cannot be told.
   // With the file's line count: the line of the last move out of the total,
@@ -168,8 +197,9 @@ class Tracker {
   // follows the cutting. So that only counts when the first reading was low.
   int job_progress(uint32_t now) const {
     if (!job_active(now)) return -1;
-    if (job_lines_ > 0) {
-      const uint64_t pct = static_cast<uint64_t>(status_.job_line) * 100 / job_lines_;
+    const uint32_t lines = plan_.lines;
+    if (lines > 0) {
+      const uint64_t pct = static_cast<uint64_t>(status_.job_line) * 100 / lines;
       return static_cast<int>(pct > 99 ? 99 : pct);
     }
     return prog_known_ && prog_p0_ <= PROGRESS_FIRST_MAX ? status_.job_percent : -1;
@@ -180,10 +210,11 @@ class Tracker {
   // percentage since the first reading, once it has run a while.
   int job_eta_seconds(uint32_t now) const {
     if (job_progress(now) < 0) return -1;
-    if (job_lines_ > 0) {
-      const uint32_t line = status_.job_line < job_lines_ ? status_.job_line : job_lines_;
+    const uint32_t lines = plan_.lines;
+    if (lines > 0) {
+      const uint32_t line = status_.job_line < lines ? status_.job_line : lines;
       if (line == 0 || status_.job_seconds < ETA_LINES_MIN_SECONDS) return -1;
-      return static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (job_lines_ - line) / line);
+      return static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (lines - line) / line);
     }
     const uint32_t dt = status_.job_seconds - prog_t0_;
     const int dp = status_.job_percent - prog_p0_;
@@ -221,7 +252,8 @@ class Tracker {
     }
   }
 
-  uint32_t job_epoch_ = 0, job_lines_ = 0;
+  uint32_t job_epoch_ = 0;
+  JobPlan plan_;
   bool prog_known_ = false;
   uint32_t prog_t0_ = 0;
   int prog_p0_ = 0;

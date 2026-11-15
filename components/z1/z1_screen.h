@@ -46,9 +46,15 @@ struct View {
                           // offline or to sleep; or the last job ended
   int done_minutes = -1;  // how long the last job took (Job done, and Idle after it)
   bool stopped = false;   // the last job ended in an alarm
+  // The big bit (the one to load at a tool change), from the job file's tool table.
+  BitType bit = BitType::UNKNOWN;
+  std::string bit_label;  // "Flat 2 mm"; empty when the file has no table
+  int next_tool = -1;     // the job's next tool change; -1 none or not known
+  int next_minutes = -1;  // until then, rounded up to the step; 0 less than a step; -1 unknown
 
   bool operator==(const View &o) const {
-    return mode == o.mode && state == o.state && tool == o.tool && wanted == o.wanted &&
+    return mode == o.mode && state == o.state && tool == o.tool && wanted == o.wanted && bit == o.bit &&
+           bit_label == o.bit_label && next_tool == o.next_tool && next_minutes == o.next_minutes &&
            job_minutes == o.job_minutes && left_minutes == o.left_minutes && progress == o.progress &&
            halt == o.halt && rpm == o.rpm && feed_pct == o.feed_pct && spindle_pct == o.spindle_pct &&
            finish_clock == o.finish_clock && since_clock == o.since_clock && done_minutes == o.done_minutes &&
@@ -73,6 +79,10 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
     // Less than one step left reads "Almost done": rounded up it would always
     // say a whole step, however close the end is.
     if (left >= 0) v.left_minutes = left < step * 60 ? 0 : ((left + 59) / 60 + step - 1) / step * step;
+    const auto next = t.next_change(now);
+    v.next_tool = next.tool;
+    if (next.tool >= 0 && next.seconds >= 0)
+      v.next_minutes = next.seconds < step * 60 ? 0 : ((next.seconds + 59) / 60 + step - 1) / step * step;
     const int rpm = t.spindle_rpm(now);
     v.rpm = rpm < 0 ? -1 : (rpm + 50) / 100 * 100;
     v.feed_pct = t.feed_override(now);
@@ -96,6 +106,18 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
     v.mode = Mode::PAUSED;
   } else {
     v.mode = t.job_active(now) ? Mode::JOB : Mode::IDLE;
+  }
+  // The next change only while cutting or paused; at a tool change, that one is the news.
+  if (v.mode != Mode::JOB && v.mode != Mode::PAUSED) v.next_tool = v.next_minutes = -1;
+  // The big bit's type and size, when the job file names it.
+  const int big = v.mode == Mode::TOOL_CHANGE ? v.wanted : v.tool;
+  if (const ToolInfo *info = t.tool_info(big)) {
+    v.bit = info->type;
+    v.bit_label = bit_label(*info);
+  } else if (big == 0 || big == 9999) {
+    v.bit = BitType::PROBE;
+  } else if (big == 8888) {
+    v.bit = BitType::LASER;
   }
   return v;
 }
@@ -197,6 +219,7 @@ struct Content {
   std::string corner;  // in the band, right
   std::string hero;    // the one thing to read from across the room
   bool hero_alert = false;  // hero in paper on an accent block: act now
+  BitType hero_bit = BitType::UNKNOWN;  // a pictogram of the bit beside the hero
   Line lines[3];  // beside the hero; centred in the whole screen when there is no hero
   int progress = -1;  // a bar along the bottom, 0-100; -1 none
 };
@@ -205,11 +228,13 @@ inline Content compose(const View &v) {
   Content c;
   const std::string elapsed = v.job_minutes >= 0 ? minutes_text(v.job_minutes) : "";
   c.hero = tool_label(v.tool);
+  c.hero_bit = v.bit;
   switch (v.mode) {
     case Mode::OFFLINE:
     case Mode::SLEEP:
       c.title = "z1mba";
       c.hero.clear();
+      c.hero_bit = BitType::UNKNOWN;
       c.lines[0] = {v.mode == Mode::OFFLINE ? "Z1 offline" : "Z1 asleep", Size::MEDIUM};
       if (v.since_clock >= 0) c.lines[1] = {"since " + clock_text(v.since_clock)};
       break;
@@ -243,7 +268,14 @@ inline Content compose(const View &v) {
       if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%", Size::SMALL, Ink::ACCENT});
       if (v.spindle_pct != 100)
         add({"Spindle override " + std::to_string(v.spindle_pct) + "%", Size::SMALL, Ink::ACCENT});
+      if (v.next_tool >= 0) {
+        const std::string when = v.next_minutes > 0   ? " in " + minutes_text(v.next_minutes)
+                                 : v.next_minutes == 0 ? " soon"
+                                                       : "";
+        add({"next " + tool_label(v.next_tool) + when});
+      }
       if (v.finish_clock >= 0) add({"done about " + clock_text(v.finish_clock)});
+      if (!v.bit_label.empty()) add({v.bit_label});
       if (v.rpm > 0) add({std::to_string(v.rpm) + " rpm", n == 0 ? Size::MEDIUM : Size::SMALL});
       break;
     }
@@ -262,10 +294,14 @@ inline Content compose(const View &v) {
       c.hero_alert = true;
       if (v.tool < 0 && v.wanted >= 0) {
         c.lines[0] = {"Measuring", Size::MEDIUM};
-        c.lines[1] = {"the new bit"};
+        c.lines[1] = v.bit_label.empty() ? Line{"the new bit"} : Line{v.bit_label, Size::MEDIUM};
       } else {
         if (v.tool >= 0 && v.tool != v.wanted) c.lines[0] = {"Remove " + tool_label(v.tool), Size::MEDIUM};
-        c.lines[1] = {v.wanted >= 0 ? "insert " + tool_label(v.wanted) : "insert the next bit"};
+        // The bit's type and size say more than its number, which is big already:
+        // as big as the line beside it allows.
+        if (v.wanted < 0) c.lines[1] = {"insert the next bit"};
+        else if (v.bit_label.empty()) c.lines[1] = {"insert " + tool_label(v.wanted)};
+        else c.lines[1] = {"insert " + v.bit_label, Size::MEDIUM};
         c.lines[2] = {"press the button"};
       }
       break;
@@ -275,6 +311,7 @@ inline Content compose(const View &v) {
       c.corner = elapsed;
       c.hero = "!";
       c.hero_alert = true;
+      c.hero_bit = BitType::UNKNOWN;
       c.lines[0] = {v.halt > 0 ? halt_reason(v.halt) : "Alarm", Size::MEDIUM};
       c.lines[1] = {"check the Z1"};
       break;
@@ -290,6 +327,7 @@ struct Box {
 // The Canvas draw() needs:
 //   int width(); int height();
 //   void fill(Ink);  void box(Box, Ink);  void vline(int x, int y, int h, Ink);
+//   void triangle(int x0, int y0, int x1, int y1, int x2, int y2, Ink);  void disc(int cx, int cy, int r, Ink);
 //   int text_width(Size, const std::string &);  int text_height(Size);
 //   void text(int x, int y_top, Size, Ink, Align, const std::string &);
 namespace detail {
@@ -315,6 +353,115 @@ template<class C> void text_in(C &c, Box b, Size from, Ink ink, Align a, const s
   if (t.empty()) return;
   const int x = a == Align::LEFT ? b.x : a == Align::RIGHT ? b.x + b.w : b.x + b.w / 2;
   c.text(x, b.y + (b.h - c.text_height(size)) / 2, size, ink, a, t);
+}
+
+// The bit seen from the side, shank up, in box b: what kind of bit it is at a
+// glance (flat, ball, V, drill...), drawn in `ink`; `gap` cuts the flutes.
+template<class C> void draw_bit(C &c, Box b, BitType type, Ink ink, Ink gap) {
+  const int w = b.w, h = b.h, cx = b.x + w / 2, bottom = b.y + h;
+  const int shank_h = h * 2 / 5, top = b.y + shank_h, body_h = h - shank_h;
+  const int slit = std::max(1, h / 28);
+  auto shank = [&](int sw) { c.box({cx - sw / 2, b.y, sw, shank_h + 1}, ink); };
+  // The helix seen from the side: thin bands rising to the right, across the body.
+  auto flutes = [&](Box body) {
+    const int x0 = body.x, x1 = body.x + body.w - 1, rise = body.w / 2, pitch = std::max(4, body.w * 4 / 5);
+    for (int y = body.y + pitch / 2; y + rise + slit < body.y + body.h; y += pitch) {
+      c.triangle(x0, y + rise, x1, y, x1, y + slit, gap);
+      c.triangle(x0, y + rise, x1, y + slit, x0, y + rise + slit, gap);
+    }
+  };
+  switch (type) {
+    case BitType::FLAT:
+    case BitType::CORN: {
+      shank(w / 2);
+      const Box body{b.x, top, w, body_h};
+      c.box(body, ink);
+      if (type == BitType::FLAT) {
+        flutes(body);
+      } else {  // a corn cob: a grid of notches
+        const int cell = std::max(3, w / 4);
+        for (int y = top + cell / 2, row = 0; y + slit <= bottom - cell / 2; y += cell, row++)
+          for (int x = b.x + (row % 2 ? cell : cell / 2); x + slit <= b.x + w - 1; x += cell) c.box({x, y, slit, slit}, gap);
+      }
+      break;
+    }
+    case BitType::SINGLE_FLUTE: {
+      // One deep flute: a single wide band winding round the body.
+      shank(w / 2);
+      const Box body{b.x, top, w, body_h};
+      c.box(body, ink);
+      const int x0 = body.x, x1 = body.x + body.w - 1, rise = body.w, band = std::max(2, body.h / 6);
+      for (int y = body.y + band / 2; y + rise + band < body.y + body.h; y += rise + band * 2) {
+        c.triangle(x0, y + rise, x1, y, x1, y + band, gap);
+        c.triangle(x0, y + rise, x1, y + band, x0, y + rise + band, gap);
+      }
+      break;
+    }
+    case BitType::THREAD: {
+      // A thread mill: a thin neck, then a short head of teeth pointing out.
+      shank(w / 2);
+      const int neck_w = std::max(2, w / 4), head_h = body_h / 2, core = std::max(2, w / 3);
+      c.box({cx - neck_w / 2, top, neck_w, body_h - head_h + 1}, ink);
+      c.box({cx - core / 2, bottom - head_h, core, head_h}, ink);
+      const int teeth = 3, pitch = std::max(3, head_h / teeth);
+      for (int i = 0; i < teeth; i++) {
+        const int y = bottom - head_h + i * pitch;
+        c.triangle(cx - core / 2, y, cx - core / 2, y + pitch - 1, b.x, y + pitch / 2, ink);
+        c.triangle(cx + core / 2, y, cx + core / 2, y + pitch - 1, b.x + w - 1, y + pitch / 2, ink);
+      }
+      break;
+    }
+    case BitType::BALL: {
+      shank(w / 2);
+      const int r = w / 2;
+      c.box({b.x, top, w, body_h - r}, ink);
+      c.disc(cx, bottom - r - 1, r, ink);
+      flutes({b.x, top, w, body_h - r});
+      break;
+    }
+    case BitType::BULL: {
+      shank(w / 2);
+      const int r = std::max(2, w / 4);
+      c.box({b.x, top, w, body_h - r}, ink);
+      c.box({b.x + r, bottom - r - 1, w - 2 * r, r + 1}, ink);
+      c.disc(b.x + r, bottom - r - 1, r, ink);
+      c.disc(b.x + w - r - 1, bottom - r - 1, r, ink);
+      flutes({b.x, top, w, body_h - r});
+      break;
+    }
+    case BitType::DRILL: {
+      const int dw = w * 3 / 5, point = dw * 3 / 5;
+      c.box({cx - dw / 2, b.y, dw, h - point}, ink);
+      c.triangle(cx - dw / 2, bottom - point - 1, cx + dw / 2, bottom - point - 1, cx, bottom - 1, ink);
+      flutes({cx - dw / 2, top, dw, body_h - point});
+      break;
+    }
+    case BitType::VBIT:
+      shank(w / 2);
+      c.triangle(b.x, top, b.x + w - 1, top, cx, bottom - 1, ink);
+      break;
+    case BitType::CHAMFER: {
+      shank(w / 2);
+      const int collar = body_h / 4;
+      c.box({b.x, top, w, collar}, ink);
+      c.triangle(b.x, top + collar, b.x + w - 1, top + collar, cx, std::min(bottom - 1, top + collar + w / 2), ink);
+      break;
+    }
+    case BitType::PROBE: {
+      const int r = std::max(2, w / 3);
+      c.box({cx - std::max(1, w / 8), b.y, std::max(2, w / 4), h - r}, ink);
+      c.disc(cx, bottom - r - 1, r, ink);
+      break;
+    }
+    case BitType::LASER: {
+      const int head = h * 2 / 5;
+      c.box({b.x, b.y, w, head}, ink);
+      c.triangle(cx - w / 4, b.y + head, cx + w / 4, b.y + head, cx, bottom - 1, ink);
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 }  // namespace detail
@@ -355,12 +502,15 @@ template<class C> void draw(C &c, const Content &k) {
 
   // The hero beside the lines on a wide screen, above them on a tall or square
   // one, or when a long hero ("Probe") would only fit beside them in a smaller font.
+  // The pictogram, beside the hero: about a third as wide as the big text is tall.
+  const int icon_w = k.hero_bit == BitType::UNKNOWN ? 0 : std::max(6, c.text_height(Size::BIG) * 3 / 10);
+  const int icon_room = icon_w > 0 ? icon_w + 2 * pad : 0;
   const bool wide = W * 10 >= H * 13 && c.text_width(Size::BIG, k.hero) + 4 * pad <= W * 3 / 5;
   Box hero{0, 0, 0, 0}, rest;
   if (k.hero.empty()) {
     rest = {pad, main.y + pad, W - 2 * pad, main.h - 2 * pad};
   } else if (wide) {
-    const int want = c.text_width(Size::BIG, k.hero) + 4 * pad;
+    const int want = c.text_width(Size::BIG, k.hero) + 4 * pad + icon_room;
     const int hw = std::clamp(want, W * 2 / 5, W * 3 / 5);
     hero = {pad, main.y + pad, hw - pad, main.h - 2 * pad};
     rest = {hw + 2 * pad, main.y + pad, W - hw - 3 * pad, main.h - 2 * pad};
@@ -370,8 +520,20 @@ template<class C> void draw(C &c, const Content &k) {
     rest = {pad, hero.y + hh + pad, W - 2 * pad, main.y + main.h - (hero.y + hh + 2 * pad)};
   }
   if (k.hero_alert) c.box(hero, Ink::ACCENT);
-  detail::text_in(c, {hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad}, Size::BIG,
-                  k.hero_alert ? Ink::PAPER : Ink::INK, Align::CENTER, k.hero);
+  const Ink hero_ink = k.hero_alert ? Ink::PAPER : Ink::INK;
+  Box hero_text{hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad};
+  // The pictogram only when the number keeps its big size beside it.
+  if (icon_w > 0 && !k.hero.empty() && c.text_width(Size::BIG, k.hero) <= hero_text.w - icon_room) {
+    const int icon_h = std::min(hero_text.h, c.text_height(Size::BIG)) * 9 / 10;
+    const int block = icon_room + c.text_width(Size::BIG, k.hero);  // icon and number, centred together
+    const int x0 = hero_text.x + (hero_text.w - block) / 2;
+    detail::draw_bit(c, {x0, hero_text.y + (hero_text.h - icon_h) / 2, icon_w, icon_h}, k.hero_bit, hero_ink,
+                     k.hero_alert ? Ink::ACCENT : Ink::PAPER);
+    hero_text = {x0 + icon_room, hero_text.y, hero_text.w - (x0 - hero_text.x) - icon_room, hero_text.h};
+    detail::text_in(c, hero_text, Size::BIG, hero_ink, Align::LEFT, k.hero);
+  } else {
+    detail::text_in(c, hero_text, Size::BIG, hero_ink, Align::CENTER, k.hero);
+  }
 
   // The lines, as a block centred in what is left; each in its own size, or
   // smaller if it does not fit, and the block cut short if it is too tall.
@@ -408,8 +570,11 @@ class Refresher {
       : settle_ms_(settle_ms), calm_ms_(calm_ms), boot_ms_(boot_ms) {}
 
   static bool matters(const View &a, const View &b) {
+    // A tool change coming within a step is worth a redraw: time to get the bit.
+    const bool soon_a = a.next_tool >= 0 && a.next_minutes == 0, soon_b = b.next_tool >= 0 && b.next_minutes == 0;
     return a.mode != b.mode || a.tool != b.tool || a.wanted != b.wanted || a.halt != b.halt ||
-           a.feed_pct != b.feed_pct || a.spindle_pct != b.spindle_pct;
+           a.feed_pct != b.feed_pct || a.spindle_pct != b.spindle_pct || a.bit != b.bit ||
+           a.bit_label != b.bit_label || a.next_tool != b.next_tool || soon_a != soon_b;
   }
 
   bool due(const View &v, uint32_t now) {

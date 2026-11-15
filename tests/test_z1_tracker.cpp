@@ -3,11 +3,20 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "../components/z1/z1_tracker.h"
 #include "check.h"
 
 using namespace z1lib;
+
+static JobPlan lines_plan(uint32_t lines, std::vector<ToolChangeAt> changes = {}, std::vector<ToolInfo> tools = {}) {
+  JobPlan p;
+  p.lines = lines;
+  p.changes = std::move(changes);
+  p.tools = std::move(tools);
+  return p;
+}
 
 static Announcement ann(const char *state) {
   Announcement a;
@@ -137,15 +146,15 @@ static void test_progress_by_lines() {
   Tracker t;
   t.set_target("192.168.1.50", 2222);
   t.on_status(0, status("<Idle|T:4,1.377,-1>"));
-  CHECK(!t.job_lines_wanted(0));
+  CHECK(!t.job_plan_wanted(0));
   const uint32_t e0 = t.job_epoch();
   t.on_status(1000, status("<Run|T:4,1.377,-1|P:0,75,1>"));
-  CHECK(t.job_epoch() == e0 + 1 && t.job_lines_wanted(1000));
+  CHECK(t.job_epoch() == e0 + 1 && t.job_plan_wanted(1000));
   CHECK(t.job_progress(1000) == -1);  // no count yet, and 75 % at the start means a short file
-  t.set_job_lines(e0, 14);            // a stale answer, for the epoch before
+  t.set_job_plan(e0, lines_plan(14));            // a stale answer, for the epoch before
   CHECK(t.job_lines() == 0);
-  t.set_job_lines(t.job_epoch(), 14);
-  CHECK(t.job_lines() == 14 && !t.job_lines_wanted(1000));
+  t.set_job_plan(t.job_epoch(), lines_plan(14));
+  CHECK(t.job_lines() == 14 && !t.job_plan_wanted(1000));
   CHECK(t.job_progress(1000) == 0 && t.job_eta_seconds(1000) == -1);
   t.on_status(2000, status("<Idle|T:4,1.377,-1|P:7,75,5>"));
   CHECK(t.job_progress(2000) == 50 && t.job_line(2000) == 7);
@@ -161,8 +170,33 @@ static void test_progress_by_lines() {
   t.on_status(5000, status("<Idle|T:4,1.385,4>"));  // the job is over
   CHECK(t.job_lines() == 0 && t.job_progress(5000) == -1);
   t.on_status(6000, status("<Run|T:4,1.385,-1|P:0,10,1>"));
-  CHECK(t.job_epoch() == e0 + 2 && t.job_lines_wanted(6000));
+  CHECK(t.job_epoch() == e0 + 2 && t.job_plan_wanted(6000));
   CHECK(t.job_progress(6000) == 10);  // the percentage until the count is in
+}
+
+// Bits and the next change: the 14-line file, T2 at line 9 and T4 at line 11.
+static void test_next_change_and_names() {
+  ToolInfo t2;
+  t2.number = 2;
+  t2.type = BitType::DRILL;
+  t2.diameter = 1;
+  t2.name = "3.175*1*10mm Drill";
+  Tracker t;
+  t.set_target("192.168.1.50", 2222);
+  t.on_status(0, status("<Run|T:4,1.377,-1|P:0,75,1>"));
+  CHECK(t.next_change(0).tool == -1);  // no plan yet
+  t.set_job_plan(t.job_epoch(), lines_plan(14, {{9, 2}, {11, 4}}, {t2}));
+  CHECK(t.next_change(0).tool == 2 && t.next_change(0).seconds == -1);  // line 0: no rate yet
+  t.on_status(1000, status("<Run|T:4,1.377,-1|P:6,75,40>"));
+  CHECK(t.next_change(1000).tool == 2 && t.next_change(1000).seconds == 40 * 3 / 6);
+  CHECK(t.tool_info(2) && t.tool_info(2)->type == BitType::DRILL && !t.tool_info(4) && !t.tool_info(-1));
+  // After the change T2 is in, the line still 7: the next is T4.
+  t.on_status(2000, status("<Run|T:2,1.388,2|P:7,79,60>"));
+  CHECK(t.next_change(2000).tool == 4 && t.next_change(2000).seconds == 60 * 4 / 7);
+  t.on_status(3000, status("<Run|T:4,1.385,4|P:14,100,91>"));
+  CHECK(t.next_change(3000).tool == -1);  // none left
+  t.on_status(4000, status("<Idle|T:4,1.385,4>"));
+  CHECK(t.job_plan().tools.empty() && !t.tool_info(2));  // forgotten with the job
 }
 
 static void test_job_epoch_after_offline() {
@@ -170,7 +204,7 @@ static void test_job_epoch_after_offline() {
   t.set_target("192.168.1.50", 2222);
   t.on_status(0, status("<Run|T:4,1.377,-1|P:100,5,60>"));
   const uint32_t e = t.job_epoch();
-  t.set_job_lines(e, 1000);
+  t.set_job_plan(e, lines_plan(1000));
   for (int i = 0; i < 3; i++) t.on_poll_failed(1000);
   CHECK(!t.online(70000));
   t.on_status(80000, status("<Run|T:4,1.377,-1|P:200,10,120>"));
@@ -249,6 +283,7 @@ int main(int argc, char **argv) {
   test_newer_source_wins();
   test_progress_and_eta();
   test_progress_by_lines();
+  test_next_change_and_names();
   test_job_epoch_after_offline();
   test_wraparound();
   test_replay_studio_session(argc > 1 ? argv[1] : "tests/fixtures/studio-session.txt");

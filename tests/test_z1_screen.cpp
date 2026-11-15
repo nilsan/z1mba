@@ -6,6 +6,7 @@
 // tests/run.sh passes the presets in screens/*.yaml, and a few other e-paper
 // sizes are built in; with --svg it also writes a preview of each screen and
 // state, to look at in a browser.
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -15,6 +16,14 @@
 #include "check.h"
 
 using namespace z1lib;
+
+static JobPlan lines_plan(uint32_t lines, std::vector<ToolChangeAt> changes = {}, std::vector<ToolInfo> tools = {}) {
+  JobPlan p;
+  p.lines = lines;
+  p.changes = std::move(changes);
+  p.tools = std::move(tools);
+  return p;
+}
 
 // Font sizes of one screen, in px as given to ESPHome's font:.
 struct Preset {
@@ -26,9 +35,10 @@ struct Preset {
 // (Roboto Condensed: about 0.5 em per character, 1.17 em line height).
 struct Canvas {
   struct Op {
-    char kind;  // f fill, b box, v vline, t text
-    Box box;
+    char kind;  // f fill, b box, v vline, t text, p triangle, c disc
+    Box box;  // the bounds
     Ink ink;
+    int pts[6];  // a triangle's corners; a disc's centre and radius
     Size size;
     std::string text;
   };
@@ -40,13 +50,21 @@ struct Canvas {
   int px(Size s) const { return s == Size::SMALL ? p.small : s == Size::MEDIUM ? p.medium : p.big; }
   int text_height(Size s) { return px(s) * 117 / 100; }
   int text_width(Size s, const std::string &t) { return static_cast<int>(t.size()) * px(s) / 2; }
-  void fill(Ink i) { ops.push_back({'f', {0, 0, p.w, p.h}, i, Size::SMALL, ""}); }
-  void box(Box b, Ink i) { ops.push_back({'b', b, i, Size::SMALL, ""}); }
-  void vline(int x, int y, int h, Ink i) { ops.push_back({'v', {x, y, 1, h}, i, Size::SMALL, ""}); }
+  void fill(Ink i) { ops.push_back({'f', {0, 0, p.w, p.h}, i, {}, Size::SMALL, ""}); }
+  void box(Box b, Ink i) { ops.push_back({'b', b, i, {}, Size::SMALL, ""}); }
+  void vline(int x, int y, int h, Ink i) { ops.push_back({'v', {x, y, 1, h}, i, {}, Size::SMALL, ""}); }
+  void triangle(int x0, int y0, int x1, int y1, int x2, int y2, Ink i) {
+    const int lx = std::min({x0, x1, x2}), ly = std::min({y0, y1, y2});
+    const Box b{lx, ly, std::max({x0, x1, x2}) - lx + 1, std::max({y0, y1, y2}) - ly + 1};
+    ops.push_back({'p', b, i, {x0, y0, x1, y1, x2, y2}, Size::SMALL, ""});
+  }
+  void disc(int cx, int cy, int r, Ink i) {
+    ops.push_back({'c', {cx - r, cy - r, 2 * r + 1, 2 * r + 1}, i, {cx, cy, r, 0, 0, 0}, Size::SMALL, ""});
+  }
   void text(int x, int y, Size s, Ink i, Align a, const std::string &t) {
     const int w = text_width(s, t);
     const int x0 = a == Align::LEFT ? x : a == Align::RIGHT ? x - w : x - w / 2;
-    ops.push_back({'t', {x0, y, w, text_height(s)}, i, s, t});
+    ops.push_back({'t', {x0, y, w, text_height(s)}, i, {}, s, t});
   }
 
   bool on_screen(const Box &b) const { return b.x >= 0 && b.y >= 0 && b.x + b.w <= p.w && b.y + b.h <= p.h; }
@@ -73,6 +91,13 @@ struct Canvas {
              "\" font-family=\"Roboto Condensed,Arial Narrow,sans-serif\" font-weight=\"700\" font-size=\"" +
              std::to_string(px(o.size)) + "\" textLength=\"" + std::to_string(o.box.w) + "\" fill=\"" +
              colour(o.ink) + "\">" + o.text + "</text>\n";
+      } else if (o.kind == 'p') {
+        s += "<polygon points=\"" + std::to_string(o.pts[0]) + "," + std::to_string(o.pts[1]) + " " +
+             std::to_string(o.pts[2]) + "," + std::to_string(o.pts[3]) + " " + std::to_string(o.pts[4]) + "," +
+             std::to_string(o.pts[5]) + "\" fill=\"" + colour(o.ink) + "\"/>\n";
+      } else if (o.kind == 'c') {
+        s += "<circle cx=\"" + std::to_string(o.pts[0]) + "\" cy=\"" + std::to_string(o.pts[1]) + "\" r=\"" +
+             std::to_string(o.pts[2]) + "\" fill=\"" + colour(o.ink) + "\"/>\n";
       } else {
         s += "<rect x=\"" + std::to_string(o.box.x) + "\" y=\"" + std::to_string(o.box.y) + "\" width=\"" +
              std::to_string(o.box.w) + "\" height=\"" + std::to_string(o.box.h) + "\" fill=\"" + colour(o.ink) +
@@ -143,6 +168,61 @@ static const std::vector<std::pair<std::string, View>> &states() {
                       v.since_clock = 14 * 60 + 32;
                     })},
       {"alarm", view(Mode::ALARM, 4, -1, 10, 14)},
+      // With the job file's tool table: a pictogram, the bit's size, the next change.
+      {"job-bit", with(view(Mode::JOB, 3, -1, 25),
+                       [](View &v) {
+                         v.bit = BitType::FLAT;
+                         v.bit_label = "Flat 2 mm";
+                         v.progress = 40;
+                         v.left_minutes = 35;
+                         v.finish_clock = 15 * 60 + 10;
+                         v.next_tool = 12;
+                         v.next_minutes = 15;
+                       })},
+      {"job-next-soon", with(view(Mode::JOB, 1, -1, 25),
+                             [](View &v) {
+                               v.bit = BitType::VBIT;
+                               v.bit_label = "V 30\u00b0 0.3 mm";
+                               v.progress = 60;
+                               v.left_minutes = 20;
+                               v.next_tool = 2;
+                               v.next_minutes = 0;
+                             })},
+      {"tool-change-bit", with(view(Mode::TOOL_CHANGE, 1, 2, 40),
+                               [](View &v) {
+                                 v.bit = BitType::DRILL;
+                                 v.bit_label = "Drill 1 mm";
+                                 v.since_clock = 14 * 60 + 21;
+                               })},
+      {"tool-change-t12", with(view(Mode::TOOL_CHANGE, 3, 12, 40),
+                               [](View &v) {
+                                 v.bit = BitType::BALL;
+                                 v.bit_label = "Ball 3.175 mm";
+                               })},
+      {"measuring-bit", with(view(Mode::TOOL_CHANGE, -1, 5, 40),
+                             [](View &v) {
+                               v.bit = BitType::CHAMFER;
+                               v.bit_label = "Chamfer 90\u00b0";
+                             })},
+      {"job-bull", with(view(Mode::JOB, 6, -1, 5), [](View &v) { v.bit = BitType::BULL; })},
+      {"job-corn", with(view(Mode::JOB, 7, -1, 5), [](View &v) { v.bit = BitType::CORN; })},
+      {"probe-bit", with(view(Mode::TOOL_CHANGE, 4, 0, 5), [](View &v) { v.bit = BitType::PROBE; })},
+      {"laser", with(view(Mode::JOB, 8888, -1, 5), [](View &v) { v.bit = BitType::LASER; })},
+      {"tool-change-single", with(view(Mode::TOOL_CHANGE, 3, 4, 20),
+                                  [](View &v) {
+                                    v.bit = BitType::SINGLE_FLUTE;
+                                    v.bit_label = "1-flute 3.175 mm";
+                                  })},
+      {"tool-change-thread", with(view(Mode::TOOL_CHANGE, 5, 6, 20),
+                                  [](View &v) {
+                                    v.bit = BitType::THREAD;
+                                    v.bit_label = "Thread 2.4 mm";
+                                  })},
+      {"tool-change-corn", with(view(Mode::TOOL_CHANGE, 1, 2, 20),
+                                [](View &v) {
+                                  v.bit = BitType::CORN;
+                                  v.bit_label = "Corn 2 mm";
+                                })},
   };
   return s;
 }
@@ -180,6 +260,32 @@ static void test_compose() {
   CHECK(c.corner == "40 min");  // no clock
   c = compose(view(Mode::TOOL_CHANGE, -1, 4));
   CHECK(c.hero == "T4" && c.lines[0].text == "Measuring" && c.corner.empty());
+  c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) {
+    v.bit = BitType::DRILL;
+    v.bit_label = "Drill 1 mm";
+  }));
+  CHECK(c.lines[1].text == "insert Drill 1 mm" && c.hero_bit == BitType::DRILL);
+  c = compose(with(view(Mode::TOOL_CHANGE, -1, 4), [](View &v) { v.bit_label = "Drill 1 mm"; }));
+  CHECK(c.lines[0].text == "Measuring" && c.lines[1].text == "Drill 1 mm");
+  c = compose(with(view(Mode::JOB, 3, -1, 25), [](View &v) {
+    v.left_minutes = 35;
+    v.next_tool = 4;
+    v.next_minutes = 15;
+    v.finish_clock = 15 * 60 + 10;
+    v.bit_label = "Flat 2 mm";
+  }));
+  CHECK(c.lines[0].text == "35 min left" && c.lines[1].text == "next T4 in 15 min" &&
+        c.lines[2].text == "done about 15:10");
+  c = compose(with(view(Mode::JOB, 3, -1, 25), [](View &v) {
+    v.next_tool = 4;
+    v.next_minutes = 0;
+    v.bit_label = "Flat 2 mm";
+  }));
+  CHECK(c.lines[0].text == "next T4 soon" && c.lines[1].text == "Flat 2 mm");
+  c = compose(with(view(Mode::JOB, 3, -1, 25), [](View &v) { v.next_tool = 4; }));
+  CHECK(c.lines[0].text == "next T4");  // no rate yet
+  c = compose(with(view(Mode::ALARM, 3, -1, 25), [](View &v) { v.bit = BitType::FLAT; }));
+  CHECK(c.hero == "!" && c.hero_bit == BitType::UNKNOWN);
   c = compose(view(Mode::TOOL_CHANGE, 2, -1));  // wanted not known yet
   CHECK(c.hero == "?" && c.lines[1].text == "insert the next bit");
 
@@ -264,11 +370,30 @@ static void test_make_view() {
   // about 70 s left. Rounded up that read "5 min"; less than a step is "Almost done".
   Tracker s;
   s.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
-  s.set_job_lines(s.job_epoch(), 14);
+  s.set_job_plan(s.job_epoch(), lines_plan(14));
   s.on_status(1, status("<Run|T:4,1.4,4|P:7,83,70>"));
   CHECK(s.job_eta_seconds(1) == 70);
   CHECK(make_view(s, 2).left_minutes == 0);
   CHECK(make_view(s, 2, 1).left_minutes == 2);  // a 1-minute step still rounds up
+
+  // The bit and the next change from the job file: T2 a drill at line 9, T4 at 11.
+  ToolInfo drill;
+  drill.number = 2;
+  drill.type = BitType::DRILL;
+  drill.diameter = 1;
+  Tracker b;
+  b.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
+  b.set_job_plan(b.job_epoch(), lines_plan(14, {{9, 2}, {11, 4}}, {drill}));
+  b.on_status(1, status("<Run|T:4,1.4,-1|P:6,75,600>"));  // 100 s per line, 3 lines to T2
+  v = make_view(b, 2);
+  CHECK(v.mode == Mode::JOB && v.bit == BitType::UNKNOWN && v.next_tool == 2 && v.next_minutes == 5);
+  b.on_status(3, status("<Tool|T:4,1.4,2|P:7,79,700>"));
+  v = make_view(b, 4);
+  CHECK(v.mode == Mode::TOOL_CHANGE && v.bit == BitType::DRILL && v.bit_label == "Drill 1 mm");
+  CHECK(v.next_tool == -1);  // this change is the news
+  b.on_status(5, status("<Run|T:2,1.4,2|P:7,79,710>"));
+  v = make_view(b, 6);
+  CHECK(v.bit == BitType::DRILL && v.next_tool == 4 && v.next_minutes == 10);  // 4 lines at ~101 s, rounded up
 
   t.on_status(50, status("<Tool|T:4,1.423,2|P:0,60,800>"));
   v = make_view(t, 60);
@@ -442,6 +567,14 @@ static void test_layout(const Preset &p, const char *svg_dir) {
                       texts[j]->text.c_str());
           ok = false;
         }
+    for (const auto &o : c.ops) {
+      if (o.kind != 'p' && o.kind != 'c') continue;
+      for (const auto *t : texts)
+        if (overlap(o.box, t->box)) {
+          std::printf("  %s %s: the pictogram overlaps '%s'\n", p.name.c_str(), name.c_str(), t->text.c_str());
+          ok = false;
+        }
+    }
     CHECK(ok);
     if (!k.hero.empty()) {
       const auto *hero = c.find(k.hero);

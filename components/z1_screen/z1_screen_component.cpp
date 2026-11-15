@@ -34,6 +34,10 @@ struct Canvas {
   void fill(::z1lib::Ink i) { it.fill(colour(i)); }
   void box(::z1lib::Box b, ::z1lib::Ink i) { it.filled_rectangle(b.x, b.y, b.w, b.h, colour(i)); }
   void vline(int x, int y, int h, ::z1lib::Ink i) { it.vertical_line(x, y, h, colour(i)); }
+  void triangle(int x0, int y0, int x1, int y1, int x2, int y2, ::z1lib::Ink i) {
+    it.filled_triangle(x0, y0, x1, y1, x2, y2, colour(i));
+  }
+  void disc(int cx, int cy, int r, ::z1lib::Ink i) { it.filled_circle(cx, cy, r, colour(i)); }
   int text_height(::z1lib::Size s) { return font(s)->get_height(); }
   int text_width(::z1lib::Size s, const std::string &t) {
     int w = 0, x_offset = 0, baseline = 0, h = 0;

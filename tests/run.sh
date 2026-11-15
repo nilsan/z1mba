@@ -7,6 +7,7 @@ out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 build() { g++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined "$@" -o "$out" -pthread; }
 build "$here/test_z1_proto.cpp" && "$out"
+build "$here/test_z1_job.cpp" && "$out"
 build "$here/test_z1_tracker.cpp" && "$out" "$here/fixtures/studio-session.txt"
 build "$here/test_z1_client.cpp" && "$out"
 

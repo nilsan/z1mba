@@ -74,11 +74,16 @@ void Z1Component::job_file_(uint32_t now) {
   if (this->job_.busy()) {
     switch (this->job_.poll(now)) {
       case ::z1lib::JobFileClient::Result::OK:
-        ESP_LOGI(TAG, "Job file %s: %u lines%s", this->job_.path().c_str(), (unsigned) this->job_.lines(),
-                 this->job_.downloaded() ? "" : " (counted before)");
-        this->job_md5_ = this->job_.md5();
-        this->job_lines_ = this->job_.lines();
-        t.set_job_lines(this->job_epoch_asked_, this->job_.lines());
+        if (this->job_.downloaded()) {
+          this->job_plan_ = this->job_.take_plan();
+          this->job_md5_ = this->job_.md5();
+        }
+        ESP_LOGI(TAG, "Job file %s: %u lines, %u bits named, %u tool changes%s", this->job_.path().c_str(),
+                 (unsigned) this->job_plan_.lines, (unsigned) this->job_plan_.tools.size(),
+                 (unsigned) this->job_plan_.changes.size(), this->job_.downloaded() ? "" : " (read before)");
+        for (const auto &tool : this->job_plan_.tools)
+          ESP_LOGD(TAG, "  T%d: %s (%s)", tool.number, ::z1lib::bit_label(tool).c_str(), tool.name.c_str());
+        t.set_job_plan(this->job_epoch_asked_, this->job_plan_);
         this->job_epoch_done_ = this->job_epoch_asked_;
         break;
       case ::z1lib::JobFileClient::Result::IDLE:
@@ -98,12 +103,12 @@ void Z1Component::job_file_(uint32_t now) {
     }
     return;
   }
-  if (!t.job_lines_wanted(now) || t.job_epoch() == this->job_epoch_done_) return;
+  if (!t.job_plan_wanted(now) || t.job_epoch() == this->job_epoch_done_) return;
   if (this->job_backoff_ && now - this->job_tried_at_ < this->job_backoff_) return;
   this->job_epoch_asked_ = t.job_epoch();
   this->job_tried_at_ = now;
   this->job_backoff_ = 0;
-  if (!this->job_.start(t.ip(), t.port(), now, this->job_md5_, this->job_lines_)) {
+  if (!this->job_.start(t.ip(), t.port(), now, this->job_md5_)) {
     ESP_LOGW(TAG, "Job file: %s", this->job_.error().c_str());
     this->job_backoff_ = 30000;
   }
@@ -139,6 +144,14 @@ void Z1Component::publish_(uint32_t now) {
   pub(this->job_progress_s_, progress >= 0 ? (float) progress : NAN);
   pub(this->time_left_s_, left >= 0 ? (float) left : NAN);
   pub(this->tool_change_bs_, t.tool_change(now));
+  // The bits' names from the job file's tool table; empty when it has none.
+  const auto *in = t.tool_info(tool);
+  const auto next_change = t.next_change(now);
+  const int named_next = next >= 0 ? next : next_change.tool;
+  const auto *coming = t.tool_info(named_next);
+  pub(this->tool_name_ts_, in != nullptr ? in->name : "");
+  pub(this->next_tool_name_ts_, coming != nullptr ? coming->name : "");
+  pub(this->next_change_s_, next >= 0 ? 0.0f : next_change.seconds >= 0 ? (float) next_change.seconds : NAN);
   // One log line per change of what matters at the machine.
   const std::string summary = std::string(online ? ::z1lib::state_name(t.state(now)) : "Offline") +
                               " tool " + std::to_string(tool) + " next " + std::to_string(next) +

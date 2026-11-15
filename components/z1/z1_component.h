@@ -28,6 +28,9 @@ class Z1Component : public Component {
   void set_state_text_sensor(text_sensor::TextSensor *s) { state_ts_ = s; }
   void set_halt_reason_text_sensor(text_sensor::TextSensor *s) { halt_ts_ = s; }
   void set_machine_ip_text_sensor(text_sensor::TextSensor *s) { ip_ts_ = s; }
+  void set_tool_name_text_sensor(text_sensor::TextSensor *s) { tool_name_ts_ = s; }
+  void set_next_tool_name_text_sensor(text_sensor::TextSensor *s) { next_tool_name_ts_ = s; }
+  void set_next_tool_change_sensor(sensor::Sensor *s) { next_change_s_ = s; }
   void set_tool_sensor(sensor::Sensor *s) { tool_s_ = s; }
   void set_next_tool_sensor(sensor::Sensor *s) { next_tool_s_ = s; }
   void set_tool_length_sensor(sensor::Sensor *s) { tool_length_s_ = s; }
@@ -52,12 +55,14 @@ class Z1Component : public Component {
   ::z1lib::JobFileClient job_;
   uint32_t job_epoch_asked_ = 0, job_epoch_done_ = 0;  // tracker epochs
   uint32_t job_tried_at_ = 0, job_backoff_ = 0;
-  std::string job_md5_;  // the last file counted, so a reconnect during its job doesn't download it again
-  uint32_t job_lines_ = 0;
+  std::string job_md5_;  // the last file read, so a reconnect during its job doesn't download it again
+  ::z1lib::JobPlan job_plan_;
   uint32_t udp_retry_ = 0;
   std::string last_error_, last_summary_;
 
   text_sensor::TextSensor *state_ts_{nullptr}, *halt_ts_{nullptr}, *ip_ts_{nullptr};
+  text_sensor::TextSensor *tool_name_ts_{nullptr}, *next_tool_name_ts_{nullptr};
+  sensor::Sensor *next_change_s_{nullptr};
   sensor::Sensor *tool_s_{nullptr}, *next_tool_s_{nullptr}, *tool_length_s_{nullptr}, *job_time_s_{nullptr};
   sensor::Sensor *job_progress_s_{nullptr}, *time_left_s_{nullptr};
   binary_sensor::BinarySensor *online_bs_{nullptr}, *tool_change_bs_{nullptr}, *job_active_bs_{nullptr},

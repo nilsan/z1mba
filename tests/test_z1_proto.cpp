@@ -127,23 +127,9 @@ static void test_job_file_frames() {
   CHECK(f.size() == 2 + 2 + 1 + 4 + 2 + 2 && f[4] == 0xB3 && f[8] == 1);
 }
 
-static void test_line_counter() {
-  LineCounter c;
-  CHECK(c.lines() == 0);
-  const std::string file = "G21\nG90\nM2\n";
-  c.feed(file.data(), 5);  // split mid-line, like a packet boundary
-  c.feed(file.data() + 5, file.size() - 5);
-  CHECK(c.lines() == 3);
-  c.feed("G0 X1", 5);  // a last line without a newline still counts
-  CHECK(c.lines() == 4);
-  c.reset();
-  CHECK(c.lines() == 0);
-}
-
 int main() {
   test_job_line();
   test_job_file_frames();
-  test_line_counter();
   test_crc_and_query();
   test_parser_byte_by_byte_with_junk();
   test_parser_rejects_bad_crc_and_footer();

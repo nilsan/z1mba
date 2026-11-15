@@ -1,6 +1,7 @@
 """z1: reads a Makera Z1 over the LAN (UDP announcements + TCP status polls).
 
-Read-only: the only frame it sends is the status query '?'. See docs/Z1-PROTOCOL.md.
+Read-only: it sends the status query '?', and while a job runs it asks which file
+plays and reads that file once (lines, bit names, tool changes). See docs/Z1-PROTOCOL.md.
 """
 
 import esphome.codegen as cg
@@ -37,6 +38,9 @@ CONF_ONLINE = "online"
 CONF_TOOL_CHANGE = "tool_change"
 CONF_JOB_ACTIVE = "job_active"
 CONF_ALARM = "alarm"
+CONF_TOOL_NAME = "tool_name"
+CONF_NEXT_TOOL_NAME = "next_tool_name"
+CONF_NEXT_TOOL_CHANGE = "next_tool_change"
 
 z1_ns = cg.esphome_ns.namespace("z1")
 Z1Component = z1_ns.class_("Z1Component", cg.Component)
@@ -44,6 +48,9 @@ Z1Component = z1_ns.class_("Z1Component", cg.Component)
 TEXT_SENSORS = {
     CONF_STATE: text_sensor.text_sensor_schema(icon="mdi:state-machine"),
     CONF_HALT_REASON: text_sensor.text_sensor_schema(icon="mdi:alert-octagon"),
+    # From the job file's tool table (as the CAM named the bit); empty without one.
+    CONF_TOOL_NAME: text_sensor.text_sensor_schema(icon="mdi:screwdriver"),
+    CONF_NEXT_TOOL_NAME: text_sensor.text_sensor_schema(icon="mdi:swap-horizontal"),
     CONF_MACHINE_IP: text_sensor.text_sensor_schema(
         icon="mdi:ip-network", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
     ),
@@ -60,12 +67,19 @@ SENSORS = {
     CONF_JOB_TIME: sensor.sensor_schema(
         unit_of_measurement=UNIT_SECOND, device_class=DEVICE_CLASS_DURATION, accuracy_decimals=0
     ),
-    # Only for files long enough to tell (z1_tracker.h, job_progress).
+    # By lines once the job file is read; before that only for long files (z1_tracker.h).
     CONF_JOB_PROGRESS: sensor.sensor_schema(
         unit_of_measurement=UNIT_PERCENT, icon="mdi:progress-clock", accuracy_decimals=0
     ),
     CONF_TIME_LEFT: sensor.sensor_schema(
         unit_of_measurement=UNIT_SECOND, device_class=DEVICE_CLASS_DURATION, accuracy_decimals=0
+    ),
+    # Seconds to the next tool change of the job (0 while one is on); empty when unknown.
+    CONF_NEXT_TOOL_CHANGE: sensor.sensor_schema(
+        unit_of_measurement=UNIT_SECOND,
+        device_class=DEVICE_CLASS_DURATION,
+        accuracy_decimals=0,
+        icon="mdi:timer-sand",
     ),
 }
 BINARY_SENSORS = {

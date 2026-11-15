@@ -45,8 +45,9 @@ same time. Tested with uploads, jobs and tool changes from Studio while z1mba-st
 ran: 90 of 90 answered, no errors in Studio.
 
 **Read-only.** z1mba sends the status query, and while a job runs it asks the Z1's
-Wi-Fi board which file is playing and downloads that file once to count its lines
-(only when its md5 is new; it backs off if Studio is transferring a file). It cannot
+Wi-Fi board which file is playing and downloads that file once to read its lines, the
+bits in its tool table and where the tool changes are (only when its md5 is new; it
+backs off if Studio is transferring a file). It cannot
 move the machine, start or stop a job, or change a setting.
 
 ## Home Assistant entities
@@ -57,6 +58,8 @@ Optional: see [Without Home Assistant](#without-home-assistant).
 |---|---|
 | State | Idle, Running, Tool change, Hold, Paused, Alarm, Homing, Sleep, Offline |
 | Tool / Next tool | the bit in the spindle; the bit the machine wants (empty when none is pending) |
+| Tool name / Next tool name | the bit's name from the job file's tool table (empty without one); the next one is the pending bit, or the job's next tool change |
+| Next tool change | seconds to the job's next tool change by its lines; 0 during one |
 | Tool change | on while the machine waits for the front button |
 | Job active, Job time | a file is loaded; seconds of machining (the clock stops at a tool change) |
 | Job progress, Time left | from the line the job is on out of the file's lines (see [Screen](#screen)) |
@@ -88,8 +91,8 @@ the bit is the big text, and beside it what is useful in that state:
 | State | Band | Beside the bit |
 |---|---|---|
 | Idle | white | "Ready"; the last job, how long and when it ended |
-| Running | black, job clock (the whole job's cutting time) | time left and "done about 15:10" for the whole job, spindle rpm; a feed or spindle override other than 100 % in red; a progress bar |
-| Tool change | red, "since 14:21" | the bit to load in white on red; "Remove T4", "insert T2", "press the button"; then "Measuring" |
+| Running | black, job clock (the whole job's cutting time) | time left, "next T3 in 15 min", "done about 15:10", the bit's size, spindle rpm; a feed or spindle override other than 100 % in red; a progress bar |
+| Tool change | red, "since 14:21" | the bit to load in white on red; "Remove T4", "insert Drill 1 mm" (or "insert T2" without a tool table), "press the button"; then "Measuring" |
 | Hold, Paused | red | "Job paused" in red, "resume on the Z1" |
 | Job done | black, the time it ended | "took 1h 47" (for 12 hours, or until the next job) |
 | Alarm | red | "!" on red, the reason |
@@ -119,6 +122,13 @@ drive waveform. That brings a refresh down to 5.5 s, red included, for a white t
 slightly less white. `fast_refresh: false` on the display gives the normal refresh. No
 three-colour panel can redraw only part of the screen, so it still flashes; a
 black-and-white panel would refresh in under a second, without the red.
+
+When the job file has a tool table (Makera Studio, MakeraCAM, EasyTrace and Fusion 360
+with Makera's post write one), the big bit gets a pictogram of its kind beside the number
+(flat, single flute, ball, bull nose, corn, V-bit, chamfer, drill, thread mill, probe) and its
+type and size in words.
+"next T3 in 15 min" comes from where the file's `M6` lines are and the time per line so far;
+a change less than one step away reads "soon", and the screen redraws for that.
 
 The progress bar and the time left go by lines. When a job starts, z1mba asks the Z1
 which file it plays and counts the file's lines; the Z1 reports the line of the last move,
@@ -209,8 +219,11 @@ esphome run z1mba-host.yaml
 - `tools/make_logo.py`: the logo SVGs
   from a hand trace of the photo.
 - `tools/screen_presets.py`: lists the screen presets for the layout test.
-- `gcode/`: air-only test jobs (no spindle, Z at the machine's clearance height), one with
-  two tool changes.
+- `tools/make_bits_job.py`: writes `gcode/z1mba-bits.nc`, an air job with six tool changes
+  (drill, corn, chamfer, single flute, ball nose, thread mill), a Makera tool table and a
+  thumbnail, to see the bit names and pictograms on the screen.
+- `gcode/`: air-only test jobs (no spindle, Z at the machine's clearance height): one with
+  two tool changes, and `z1mba-bits.nc` with six named bits.
 
 ## Development
 

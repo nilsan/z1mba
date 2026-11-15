@@ -110,7 +110,8 @@ static void test_refused_and_bad_address() {
 // The file goes out in `packet`-byte pieces. Options: nothing playing, refuse
 // the download, drop the first reply to data packet 2 (the client must ask again).
 struct FakeBoard {
-  std::string file = std::string(";@MKR|BEGIN\n") + std::string(300, 'x') + "\nG21\nG0 X1\nM2\n";
+  std::string file = std::string(";@MKR|TOOL|number=3|name=Flat 2mm|type=Flat End|diameter=2\n") +
+                     std::string(300, 'x') + "\nT3 M6\nG0 X1\nM2\n";
   std::string path = "/sd/gcodes/my job.nc", md5 = "dc5a9cb004cf8ecfed04226371146553";
   size_t packet = 100;
   bool idle = false, refuse = false, drop_once = false;
@@ -175,8 +176,8 @@ struct FakeBoard {
   }
 };
 
-static JobFileClient::Result ask(JobFileClient &c, uint16_t port, const std::string &md5 = "", uint32_t lines = 0) {
-  if (!c.start("127.0.0.1", port, now_ms(), md5, lines)) return JobFileClient::Result::FAILED;
+static JobFileClient::Result ask(JobFileClient &c, uint16_t port, const std::string &md5 = "") {
+  if (!c.start("127.0.0.1", port, now_ms(), md5)) return JobFileClient::Result::FAILED;
   while (true) {
     auto r = c.poll(now_ms());
     if (r != JobFileClient::Result::PENDING) return r;
@@ -197,7 +198,9 @@ static void test_job_file_download() {
   JobFileClient c(fast());
   CHECK(ask(c, b.port) == JobFileClient::Result::OK);
   CHECK(c.path() == "/sd/gcodes/my job.nc" && c.md5() == b.md5);
-  CHECK(c.downloaded() && c.packets() == 4 && c.lines() == 5);
+  CHECK(c.downloaded() && c.packets() == 4 && c.plan().lines == 5);
+  CHECK(c.plan().tool(3) && c.plan().tool(3)->type == BitType::FLAT);
+  CHECK(c.plan().changes.size() == 1 && c.plan().changes[0].line == 3 && c.plan().changes[0].tool == 3);
   CHECK(!c.busy());
 }
 
@@ -207,7 +210,7 @@ static void test_job_file_requests() {
   b.run();
   JobFileClient c(fast());
   CHECK(ask(c, b.port) == JobFileClient::Result::OK);
-  CHECK(c.lines() == 5);
+  CHECK(c.plan().lines == 5);
   c.close();
   b.th.join();
   CHECK(b.got.size() >= 2 && b.got[0].first == TYPE_JOB_FILE && b.got[0].second.empty());
@@ -221,8 +224,8 @@ static void test_job_file_known_md5_and_idle() {
     FakeBoard b;
     b.run();
     JobFileClient c(fast());
-    CHECK(ask(c, b.port, b.md5, 1234) == JobFileClient::Result::OK);
-    CHECK(!c.downloaded() && c.lines() == 1234);
+    CHECK(ask(c, b.port, b.md5) == JobFileClient::Result::OK);
+    CHECK(!c.downloaded() && c.plan().lines == 0);  // the caller keeps the plan it has
     b.th.join();
     CHECK(b.got.size() == 1);  // only JOB_FILE
   }

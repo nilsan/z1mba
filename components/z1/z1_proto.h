@@ -87,23 +87,6 @@ inline bool parse_job_file(const std::string &text, std::string &path, std::stri
   return true;
 }
 
-// Counts the lines of a file fed in pieces, without keeping it: the newlines,
-// plus one for a last line without a newline.
-class LineCounter {
- public:
-  void feed(const char *data, size_t n) {
-    for (size_t i = 0; i < n; i++)
-      if (data[i] == '\n') newlines_++;
-    if (n) partial_ = data[n - 1] != '\n';
-  }
-  uint32_t lines() const { return newlines_ + (partial_ ? 1 : 0); }
-  void reset() { newlines_ = 0, partial_ = false; }
-
- private:
-  uint32_t newlines_ = 0;
-  bool partial_ = false;
-};
-
 struct Frame {
   uint8_t type;
   std::string payload;

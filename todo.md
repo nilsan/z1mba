@@ -18,9 +18,9 @@
 - [x] On the real 2.9" (step 3): pins, colours, refresh time (fast refresh, 19.5 s -> 5.5 s)
 - [ ] Fonts that read across the room, from the machine
 - [ ] Offer `fast_refresh` upstream to ESPHome's epaper_spi, then drop components/z1_epaper
-- [ ] Bit type pictogram (flat, ball, V-bit, drill...) next to the number, once the type is known
+- [x] Bit type pictogram (flat, single flute, ball, bull nose, corn, V-bit, chamfer, drill, thread mill, probe, laser) next to the number
 - [ ] Screen preview on the host build (ESPHome `sdl` display) to see the real fonts without hardware
-- [ ] Bit type and size per T-number: read the ;@MKR|TOOL header of the running job from the Z1 (revived: the download works when sent as a FILE_START frame; the first packet holds the header, see docs/Z1-PROTOCOL.md "Job file")
+- [x] Bit type and size per T-number from the job file's tool table (Makera ;@MKR|TOOL and Fusion comments), on the screen and as HA text sensors
 - [x] Job file from the Z1: which file plays (0xB7), download once per md5 and count its lines; progress and time left by lines
 - [x] "Almost done" instead of a rounded-up "5 min left" when less than one step is left
 - [x] Progress bar and time left on a long job (from `P:`), and as HA sensors
@@ -31,7 +31,9 @@
 - [ ] Bit names/types shared with cnc-facing's catalogue (flat, ball, engraving, corn, drill, chamfer)
 - [-] ~~Tool-change screen in the bit's colour~~ dropped: e-paper, and type + size as text says more than a colour
 - [ ] Test: alarm and H: codes, pause/hold, a long job, `progress` (file name, time left)
-- [ ] Job plan: "T2 · next T3 in ~12 min" (note each M6 line during the download), and a redraw a few minutes before the change
+- [x] Job plan: "next T3 in 15 min" from the M6 lines, "soon" (and a redraw) under one step; Next tool change sensor
+- [x] See on the panel: the pictograms and bit names with gcode/z1mba-bits.nc
+- [ ] See on a real job: "next T3 in N min" and the time left by lines
 - [ ] Bit life in Home Assistant (cut time per bit)
 
 ## Logo

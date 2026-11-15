@@ -26,6 +26,12 @@ z1:
     name: Tool
   next_tool:
     name: Next tool
+  tool_name:
+    name: Tool name
+  next_tool_name:
+    name: Next tool name
+  next_tool_change:
+    name: Next tool change
   tool_length:
     name: Tool length
   job_time:

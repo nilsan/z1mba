@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "z1_job.h"
 #include "z1_proto.h"
 
 namespace z1lib {
@@ -181,10 +182,10 @@ class StatusClient {
   std::string error_;
 };
 
-// Which file the Z1 is playing, and how many lines it has. Asks the Wi-Fi
-// board with JOB_FILE; unless the md5 is one already counted, downloads the
-// file (FILE_START .. FILE_END, stop-and-wait) and counts its newlines packet by
-// packet without keeping it. One connection, driven from loop(), never blocking.
+// Which file the Z1 is playing, and what it says (z1_job.h: lines, bits, tool
+// changes). Asks the Wi-Fi board with JOB_FILE; unless the md5 is the one
+// already read, downloads the file (FILE_START .. FILE_END, stop-and-wait) and
+// scans it packet by packet without keeping it. One connection, driven from loop(), never blocking.
 // Only one transfer runs at a time across all clients, so a refusal (another
 // client, e.g. Studio, is transferring) ends the attempt: try again later.
 class JobFileClient {
@@ -204,19 +205,19 @@ class JobFileClient {
 
   bool busy() const { return phase_ != Phase::IDLE; }
 
-  // known_md5 / known_lines: a file counted earlier. The same md5 skips the download.
-  bool start(const std::string &ip, uint16_t port, uint32_t now, const std::string &known_md5 = "",
-             uint32_t known_lines = 0) {
+  // known_md5: the file read last time. The same md5 skips the download
+  // (Result OK with downloaded() false: the caller keeps the plan it has).
+  bool start(const std::string &ip, uint16_t port, uint32_t now, const std::string &known_md5 = "") {
     close();
     parser_.reset();
-    counter_.reset();
+    scanner_.reset();
+    plan_.clear();
     error_.clear();
     path_.clear();
     md5_.clear();
-    lines_ = packets_ = seq_ = 0;
+    packets_ = seq_ = 0;
     downloaded_ = refused_ = owner_ = give_up_ = false;
     known_md5_ = known_md5;
-    known_lines_ = known_lines;
     started_ = now;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -229,7 +230,8 @@ class JobFileClient {
     return true;
   }
 
-  // Call from loop(). OK: path(), md5() and lines() are set. FAILED: error() says why.
+  // Call from loop(). OK: path(), md5() and, when downloaded(), plan() are set.
+  // FAILED: error() says why.
   Result poll(uint32_t now) {
     if (phase_ == Phase::IDLE) return Result::FAILED;
     now_ = now;
@@ -276,7 +278,8 @@ class JobFileClient {
 
   const std::string &path() const { return path_; }
   const std::string &md5() const { return md5_; }
-  uint32_t lines() const { return lines_; }
+  const JobPlan &plan() const { return plan_; }
+  JobPlan take_plan() { return std::move(plan_); }
   uint32_t packets() const { return packets_; }
   bool downloaded() const { return downloaded_; }  // false: the md5 was known
   bool refused() const { return refused_; }
@@ -313,8 +316,7 @@ class JobFileClient {
         if (f.type != TYPE_JOB_FILE || !parse_job_file(f.payload, path_, md5_)) return;
         if (path_.empty()) {
           done_ = finish_(Result::IDLE);
-        } else if (known_lines_ > 0 && !md5_.empty() && md5_ == known_md5_) {
-          lines_ = known_lines_;
+        } else if (!md5_.empty() && md5_ == known_md5_) {
           done_ = finish_(Result::OK);
         } else if (request_(TYPE_FILE_START, download_request(path_))) {
           phase_ = Phase::START;
@@ -352,7 +354,7 @@ class JobFileClient {
           done_ = failed_("compressed copy");  // QuickLZ, from /sd/gcodes/.lz
           return;
         }
-        counter_.feed(data, n);
+        scanner_.feed(data, n);
         if (seq_ >= packets_) {
           if (request_(TYPE_FILE_END, "")) phase_ = Phase::END;
         } else {
@@ -384,7 +386,8 @@ class JobFileClient {
 
   Result finish_(Result r) {
     if (phase_ == Phase::END) {
-      lines_ = counter_.lines();
+      scanner_.finish();
+      plan_ = scanner_.take();
       downloaded_ = true;
     }
     owner_ = false;  // FILE_END was sent, or no transfer was started
@@ -418,9 +421,10 @@ class JobFileClient {
   uint8_t tries_ = 0;
   std::vector<uint8_t> out_;
   FrameParser parser_;
-  LineCounter counter_;
+  JobScanner scanner_;
+  JobPlan plan_;
   std::string path_, md5_, known_md5_, error_;
-  uint32_t lines_ = 0, known_lines_ = 0, packets_ = 0, seq_ = 0;
+  uint32_t packets_ = 0, seq_ = 0;
   bool downloaded_ = false, refused_ = false, owner_ = false, give_up_ = false;
 };
 
