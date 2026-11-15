@@ -48,6 +48,12 @@ class Z1Component : public Component {
   ::z1lib::Tracker tracker_;
   ::z1lib::UdpListener udp_;
   ::z1lib::StatusClient client_;
+  void job_file_(uint32_t now);
+  ::z1lib::JobFileClient job_;
+  uint32_t job_epoch_asked_ = 0, job_epoch_done_ = 0;  // tracker epochs
+  uint32_t job_tried_at_ = 0, job_backoff_ = 0;
+  std::string job_md5_;  // the last file counted, so a reconnect during its job doesn't download it again
+  uint32_t job_lines_ = 0;
   uint32_t udp_retry_ = 0;
   std::string last_error_, last_summary_;
 

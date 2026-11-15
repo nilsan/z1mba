@@ -44,8 +44,10 @@ On firmware 1.1.3 the Z1 serves several clients at once, so z1mba, Makera Studio
 same time. Tested with uploads, jobs and tool changes from Studio while z1mba-style polls
 ran: 90 of 90 answered, no errors in Studio.
 
-**Read-only.** The only frame z1mba sends is the status query. It cannot move the
-machine, start or stop a job, or change a setting.
+**Read-only.** z1mba sends the status query, and while a job runs it asks the Z1's
+Wi-Fi board which file is playing and downloads that file once to count its lines
+(only when its md5 is new; it backs off if Studio is transferring a file). It cannot
+move the machine, start or stop a job, or change a setting.
 
 ## Home Assistant entities
 
@@ -57,7 +59,7 @@ Optional: see [Without Home Assistant](#without-home-assistant).
 | Tool / Next tool | the bit in the spindle; the bit the machine wants (empty when none is pending) |
 | Tool change | on while the machine waits for the front button |
 | Job active, Job time | a file is loaded; seconds of machining (the clock stops at a tool change) |
-| Job progress, Time left | on a long job only (see [Screen](#screen)) |
+| Job progress, Time left | from the line the job is on out of the file's lines (see [Screen](#screen)) |
 | Alarm, Alarm reason | e.g. Cover open, Emergency stop |
 | Online, Machine IP, Tool length, WiFi signal | diagnostics |
 
@@ -118,10 +120,14 @@ slightly less white. `fast_refresh: false` on the display gives the normal refre
 three-colour panel can redraw only part of the screen, so it still flashes; a
 black-and-white panel would refresh in under a second, without the red.
 
-The time left and the progress bar are for long jobs. The Z1 only says how much of the file
-Studio has sent it, which follows the cutting on a long file but not a short one, so the
-time left appears once the job has run a couple of minutes, and not at all on a short
-file. The tool change screen comes up as soon as the Z1 names the next bit, a few
+The progress bar and the time left go by lines. When a job starts, z1mba asks the Z1
+which file it plays and counts the file's lines; the Z1 reports the line of the last move,
+so progress is that line out of the total, and the time left is the time per line so far
+times the lines to go (from 30 s into the job). The line only moves on moves, so through
+long dwells and tool changes the estimate runs high. The time left is shown in 5-minute
+steps, rounded up, and "Almost done" below one step. Until the file is counted, or for a
+file that can't be (over 8 MB, or a compressed copy), they fall back to how much of the
+file the Z1 has read, which follows the cutting on a long file only. The tool change screen comes up as soon as the Z1 names the next bit, a few
 seconds before it stops for it, and stays through the measuring.
 
 At boot the screen waits up to 20 s for the network and the Z1, so the first picture is
@@ -195,7 +201,8 @@ esphome run z1mba-host.yaml
 ## Tools
 
 - `tools/z1probe.py`: probe a Z1 from any computer, standard-library Python only. Listen
-  for announcements, poll status, test what a second client gets. `--log runs/NAME.jsonl`
+  for announcements, poll status, test what a second client gets, ask which file is playing
+  (`jobfile`) and read a file's header (`head`). `--log runs/NAME.jsonl`
   writes JSON lines. `runs/` is ignored by git: raw logs name your machine and your LAN.
 - `tools/make_fixture.py`: turn a probe log into an anonymised replay file for the C++
   tests. Machine names become `Makera_Z1_000000`, addresses `192.168.1.50` and up.

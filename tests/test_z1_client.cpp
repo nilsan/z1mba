@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #include "../components/z1/z1_client.h"
 #include "check.h"
@@ -105,6 +106,182 @@ static void test_refused_and_bad_address() {
   CHECK(c.error() == "bad address not-an-ip");
 }
 
+// The Wi-Fi board's job-file side: JOB_FILE and the download, on one connection.
+// The file goes out in `packet`-byte pieces. Options: nothing playing, refuse
+// the download, drop the first reply to data packet 2 (the client must ask again).
+struct FakeBoard {
+  std::string file = std::string(";@MKR|BEGIN\n") + std::string(300, 'x') + "\nG21\nG0 X1\nM2\n";
+  std::string path = "/sd/gcodes/my job.nc", md5 = "dc5a9cb004cf8ecfed04226371146553";
+  size_t packet = 100;
+  bool idle = false, refuse = false, drop_once = false;
+  std::vector<std::pair<uint8_t, std::string>> got;  // what the client sent
+  int srv = -1;
+  uint16_t port = 0;
+  std::thread th;
+
+  void run() {
+    srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(srv, (sockaddr *) &a, sizeof(a));
+    ::listen(srv, 4);
+    socklen_t len = sizeof(a);
+    ::getsockname(srv, (sockaddr *) &a, &len);
+    port = ntohs(a.sin_port);
+    th = std::thread([this] {
+      int c = ::accept(srv, nullptr, nullptr);
+      if (c < 0) return;
+      FrameParser p;
+      uint8_t buf[512];
+      const uint32_t count = (uint32_t) ((file.size() + packet - 1) / packet);
+      auto reply = [&](uint8_t type, const std::string &payload) {
+        auto f = build_frame(type, payload);
+        ::send(c, f.data(), f.size(), 0);
+      };
+      while (true) {
+        const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        p.feed(buf, (size_t) n, [&](const Frame &f) {
+          got.emplace_back(f.type, f.payload);
+          if (f.type == TYPE_JOB_FILE) reply(TYPE_JOB_FILE, idle ? "|" : path + "|" + md5);
+          else if (f.type == TYPE_FILE_START && refuse) reply(TYPE_REFUSED, "Other client is currently uploading/downloading");
+          else if (f.type == TYPE_FILE_START) reply(TYPE_FILE_MD5, md5);
+          else if (f.type == TYPE_FILE_VIEW) reply(TYPE_FILE_VIEW, u32be(count) + u32be((uint32_t) packet));
+          else if (f.type == TYPE_FILE_DATA) {
+            const uint32_t seq = u32be(f.payload);
+            if (seq == 2 && drop_once) {
+              drop_once = false;
+              return;
+            }
+            reply(TYPE_FILE_DATA, u32be(seq) + file.substr((seq - 1) * packet, packet));
+          } else if (f.type == TYPE_FILE_END) reply(TYPE_NORMAL_INFO_FOR_TEST, "ok");
+        });
+      }
+      ::close(c);
+    });
+  }
+  static constexpr uint8_t TYPE_NORMAL_INFO_FOR_TEST = 0x90;
+  size_t sent(uint8_t type) const {
+    size_t n = 0;
+    for (const auto &g : got) n += g.first == type;
+    return n;
+  }
+  ~FakeBoard() {
+    if (th.joinable()) th.join();
+    ::close(srv);
+  }
+};
+
+static JobFileClient::Result ask(JobFileClient &c, uint16_t port, const std::string &md5 = "", uint32_t lines = 0) {
+  if (!c.start("127.0.0.1", port, now_ms(), md5, lines)) return JobFileClient::Result::FAILED;
+  while (true) {
+    auto r = c.poll(now_ms());
+    if (r != JobFileClient::Result::PENDING) return r;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+static JobFileClient::Config fast() {
+  JobFileClient::Config cfg;
+  cfg.reply_timeout_ms = 150;
+  cfg.packet_gap_ms = 2;
+  return cfg;
+}
+
+static void test_job_file_download() {
+  FakeBoard b;
+  b.run();
+  JobFileClient c(fast());
+  CHECK(ask(c, b.port) == JobFileClient::Result::OK);
+  CHECK(c.path() == "/sd/gcodes/my job.nc" && c.md5() == b.md5);
+  CHECK(c.downloaded() && c.packets() == 4 && c.lines() == 5);
+  CHECK(!c.busy());
+}
+
+static void test_job_file_requests() {
+  FakeBoard b;
+  b.drop_once = true;  // one lost reply: asked again
+  b.run();
+  JobFileClient c(fast());
+  CHECK(ask(c, b.port) == JobFileClient::Result::OK);
+  CHECK(c.lines() == 5);
+  c.close();
+  b.th.join();
+  CHECK(b.got.size() >= 2 && b.got[0].first == TYPE_JOB_FILE && b.got[0].second.empty());
+  CHECK(b.got[1].first == TYPE_FILE_START && b.got[1].second == "download /sd/gcodes/my\x01job.nc\n");
+  CHECK(b.sent(TYPE_FILE_DATA) == 5);  // 4 packets, packet 2 twice
+  CHECK(b.sent(TYPE_FILE_END) == 1 && b.sent(TYPE_FILE_CAN) == 0);
+}
+
+static void test_job_file_known_md5_and_idle() {
+  {
+    FakeBoard b;
+    b.run();
+    JobFileClient c(fast());
+    CHECK(ask(c, b.port, b.md5, 1234) == JobFileClient::Result::OK);
+    CHECK(!c.downloaded() && c.lines() == 1234);
+    b.th.join();
+    CHECK(b.got.size() == 1);  // only JOB_FILE
+  }
+  {
+    FakeBoard b;
+    b.idle = true;
+    b.run();
+    JobFileClient c(fast());
+    CHECK(ask(c, b.port) == JobFileClient::Result::IDLE);
+    CHECK(c.path().empty());
+  }
+}
+
+static void test_job_file_refused_and_compressed() {
+  {
+    FakeBoard b;
+    b.refuse = true;
+    b.run();
+    JobFileClient c(fast());
+    CHECK(ask(c, b.port) == JobFileClient::Result::FAILED);
+    CHECK(c.refused() && !c.give_up());
+    b.th.join();
+    CHECK(b.sent(TYPE_FILE_CAN) == 0);  // not ours to cancel
+  }
+  {
+    FakeBoard b;
+    b.file = std::string("\0\0qlz", 5) + std::string(200, 'x');
+    b.run();
+    JobFileClient c(fast());
+    CHECK(ask(c, b.port) == JobFileClient::Result::FAILED);
+    CHECK(c.give_up() && c.error() == "compressed copy");
+    b.th.join();
+    CHECK(b.sent(TYPE_FILE_CAN) == 1);  // ours: cancelled
+  }
+}
+
+static void test_job_file_too_big_and_silent() {
+  {
+    FakeBoard b;
+    b.file = std::string(5000, '\n');
+    b.run();
+    JobFileClient::Config cfg = fast();
+    cfg.max_packets = 10;
+    JobFileClient c(cfg);
+    CHECK(ask(c, b.port) == JobFileClient::Result::FAILED);
+    CHECK(c.give_up());
+    b.th.join();
+    CHECK(b.sent(TYPE_FILE_DATA) == 0 && b.sent(TYPE_FILE_CAN) == 1);
+  }
+  {
+    FakeZ1 z('s');  // answers nothing to frames it doesn't know
+    JobFileClient::Config cfg = fast();
+    cfg.tries = 2;
+    JobFileClient c(cfg);
+    CHECK(ask(c, z.port) == JobFileClient::Result::FAILED);
+    CHECK(c.error() == "no reply");
+  }
+}
+
 static void test_udp_listener() {
   UdpListener l;
   CHECK(l.open(0));
@@ -135,5 +312,10 @@ int main() {
   test_closed_and_silent();
   test_refused_and_bad_address();
   test_udp_listener();
+  test_job_file_download();
+  test_job_file_requests();
+  test_job_file_known_md5_and_idle();
+  test_job_file_refused_and_compressed();
+  test_job_file_too_big_and_silent();
   DONE("z1_client");
 }

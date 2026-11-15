@@ -106,7 +106,44 @@ static void test_announcement() {
   CHECK(!parse_announcement(",,", a));
 }
 
+static void test_job_line() {
+  Status st;
+  CHECK(parse_status("<Run|MPos:0,0,0|T:4,1.377,2|P:7,79,10>", st));
+  CHECK(st.has_job && st.job_line == 7 && st.job_percent == 79 && st.job_seconds == 10);
+  CHECK(parse_status("<Idle|T:4,1.377,-1>", st) && !st.has_job && st.job_line == 0);
+}
+
+static void test_job_file_frames() {
+  std::string path, md5;
+  CHECK(parse_job_file("/sd/gcodes/z1mba-toolchange.nc|dc5a9cb004cf8ecfed04226371146553", path, md5));
+  CHECK(path == "/sd/gcodes/z1mba-toolchange.nc" && md5 == "dc5a9cb004cf8ecfed04226371146553");
+  CHECK(parse_job_file("|", path, md5) && path.empty() && md5.empty());
+  CHECK(!parse_job_file("nothing", path, md5));
+  CHECK(download_request("/sd/gcodes/my job.nc") == "download /sd/gcodes/my\x01job.nc\n");
+  CHECK(u32be(0x01020304) == std::string("\x01\x02\x03\x04"));
+  CHECK(u32be(std::string("\x00\x00\x04\x00", 4)) == 1024);
+  CHECK(u32be(std::string("\x01")) == 0);  // too short
+  const auto f = build_frame(TYPE_FILE_DATA, u32be(1));
+  CHECK(f.size() == 2 + 2 + 1 + 4 + 2 + 2 && f[4] == 0xB3 && f[8] == 1);
+}
+
+static void test_line_counter() {
+  LineCounter c;
+  CHECK(c.lines() == 0);
+  const std::string file = "G21\nG90\nM2\n";
+  c.feed(file.data(), 5);  // split mid-line, like a packet boundary
+  c.feed(file.data() + 5, file.size() - 5);
+  CHECK(c.lines() == 3);
+  c.feed("G0 X1", 5);  // a last line without a newline still counts
+  CHECK(c.lines() == 4);
+  c.reset();
+  CHECK(c.lines() == 0);
+}
+
 int main() {
+  test_job_line();
+  test_job_file_frames();
+  test_line_counter();
   test_crc_and_query();
   test_parser_byte_by_byte_with_junk();
   test_parser_rejects_bad_crc_and_footer();

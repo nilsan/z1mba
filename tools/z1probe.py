@@ -10,6 +10,7 @@ Standard library only, so it runs on any laptop next to the machine:
     python3 z1probe.py watch IP               # listen + polite poll together (the main test)
     python3 z1probe.py send IP progress       # one console command, print the reply
     python3 z1probe.py head IP /sd/gcodes/x.nc # the first packet of a file (its header), then cancel
+    python3 z1probe.py jobfile IP             # which file is playing (path and md5)
 
 Add --log FILE to any command to also write JSON lines, one per event.
 
@@ -36,12 +37,15 @@ MAX_LEN = 8200
 
 CTRL_SINGLE = 0xA1
 CTRL_MULTI = 0xA2
+FILE_START = 0xB0
 FILE_MD5 = 0xB1
 FILE_VIEW = 0xB2
 FILE_DATA = 0xB3
 FILE_CAN = 0xB5
+JOB_FILE = 0xB7
 STATUS_RES = 0x81
 NORMAL_INFO = 0x90
+REFUSED = 0x91
 TYPE_NAMES = {
     0x71: "FIRM_VER",
     0x81: "STATUS_RES",
@@ -50,6 +54,7 @@ TYPE_NAMES = {
     0x84: "LOAD_FINISH",
     0x85: "LOAD_ERROR",
     0x90: "NORMAL_INFO",
+    0x91: "REFUSED",
     0xA1: "CTRL_SINGLE",
     0xA2: "CTRL_MULTI",
     0xB0: "FILE_START",
@@ -59,6 +64,7 @@ TYPE_NAMES = {
     0xB4: "FILE_END",
     0xB5: "FILE_CAN",
     0xB6: "FILE_RETRY",
+    0xB7: "JOB_FILE",
 }
 
 DISCOVERY_PORT = 3333
@@ -303,9 +309,12 @@ def send(host: str, port: int, command: str, wait: float, log: Log) -> list[str]
 def head(host: str, port: int, path: str, log: Log, wait: float = 5.0) -> bytes:
     """The first data packet of a file on the Z1 (up to 8 KB), then cancel the transfer.
 
-    Makera's framed download, as the Carvera Community controller does it: send
-    `download <path>` (spaces as 0x01), get FILE_MD5, ask FILE_VIEW, get the
-    packet count, ask FILE_DATA 1, get it (4-byte sequence + data), FILE_CAN.
+    Makera's framed download, handled by the Wi-Fi board itself: send a FILE_START
+    frame with `download <path>` (spaces as 0x01), get FILE_MD5, ask FILE_VIEW, get
+    the packet count, ask FILE_DATA 1, get it (4-byte sequence + data), FILE_CAN.
+    The same text inside CTRL_MULTI goes to the motion controller, which never answers.
+    Anything but FILE_MD5 to the start (REFUSED: another client is transferring, or
+    too many clients) means the transfer is not ours, so no FILE_CAN is sent then.
     """
     sock, how, dt = _connect(host, port, 4.0)
     log("tcp", f"{how} in {dt * 1000:.0f} ms", outcome=how, ms=round(dt * 1000))
@@ -313,10 +322,11 @@ def head(host: str, port: int, path: str, log: Log, wait: float = 5.0) -> bytes:
         return b""
     parser = FrameParser()
     data = b""
+    owner = refused = False
     try:
-        sock.sendall(build_frame(CTRL_MULTI, b"download " + path.replace(" ", "\x01").encode() + b"\n"))
+        sock.sendall(build_frame(FILE_START, b"download " + path.replace(" ", "\x01").encode() + b"\n"))
         end = time.monotonic() + wait
-        while time.monotonic() < end and not data:
+        while time.monotonic() < end and not data and not refused:
             sock.settimeout(max(0.05, end - time.monotonic()))
             try:
                 chunk = sock.recv(16384)
@@ -326,6 +336,7 @@ def head(host: str, port: int, path: str, log: Log, wait: float = 5.0) -> bytes:
                 break
             for f in parser.feed(chunk):
                 if f.ptype == FILE_MD5:
+                    owner = True
                     log("frame", f"FILE_MD5 {f.payload.decode('ascii', 'replace')}")
                     sock.sendall(build_frame(FILE_VIEW, b""))
                 elif f.ptype == FILE_VIEW:
@@ -335,14 +346,56 @@ def head(host: str, port: int, path: str, log: Log, wait: float = 5.0) -> bytes:
                     data = f.payload[4:]
                     log("frame", f"FILE_DATA #{int.from_bytes(f.payload[:4], 'big')}, {len(data)} bytes")
                     break
+                elif not owner and f.ptype not in (STATUS_RES, NORMAL_INFO):
+                    refused = True
+                    log("refused", f"{f.name}: {f.payload.decode('utf-8', 'replace')[:120]!r}", ptype=f.ptype)
+                    break
                 else:
                     log("frame", f"{f.name}: {f.payload[:120]!r}", ptype=f.ptype)
     finally:
         try:
-            sock.sendall(build_frame(FILE_CAN, b""))
+            if owner:
+                sock.sendall(build_frame(FILE_CAN, b""))
         finally:
             sock.close()
     return data
+
+
+def jobfile(host: str, port: int, log: Log, wait: float = 3.0) -> tuple[str, str] | None:
+    """Ask the Wi-Fi board which file is playing: an empty JOB_FILE frame.
+
+    The reply is a JOB_FILE frame with "path|md5", or "|" when nothing plays.
+    Returns (path, md5), ("", "") when idle, or None when there was no answer.
+    """
+    sock, how, dt = _connect(host, port, 4.0)
+    log("tcp", f"{how} in {dt * 1000:.0f} ms", outcome=how, ms=round(dt * 1000))
+    if not sock:
+        return None
+    parser = FrameParser()
+    try:
+        sock.sendall(build_frame(JOB_FILE, b""))
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            sock.settimeout(max(0.05, end - time.monotonic()))
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            for f in parser.feed(chunk):
+                text = f.payload.decode("utf-8", "replace")
+                if f.ptype != JOB_FILE:
+                    log("frame", f"{f.name}: {text[:120]!r}", ptype=f.ptype, crc_ok=f.crc_ok)
+                    continue
+                path, _, md5 = text.partition("|")
+                path, md5 = path.strip(), md5.strip()
+                log("jobfile", f"{path or '(nothing playing)'} {md5}".rstrip(), path=path, md5=md5)
+                return path, md5
+    finally:
+        sock.close()
+    log("result", "no JOB_FILE reply", outcome="silent")
+    return None
 
 
 def second(host: str, port: int, plain: bool, log: Log) -> str:
@@ -428,6 +481,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("path", help="e.g. /sd/gcodes/job.nc")
     p.add_argument("--port", type=int, default=MACHINE_PORT)
 
+    p = sub.add_parser("jobfile", help="which file is playing (path|md5), from the Wi-Fi board")
+    p.add_argument("host")
+    p.add_argument("--port", type=int, default=MACHINE_PORT)
+
     a = ap.parse_args(argv)
     log = Log(a.log)
     stop = threading.Event()
@@ -436,6 +493,11 @@ def main(argv: list[str] | None = None) -> int:
             listen(log, stop, a.seconds)
         elif a.cmd == "head":
             sys.stdout.write(head(a.host, a.port, a.path, log).decode("utf-8", "replace") + "\n")
+        elif a.cmd == "jobfile":
+            got = jobfile(a.host, a.port, log)
+            if got is None:
+                return 1
+            print(f"{got[0]}|{got[1]}" if got[0] else "nothing playing")
         elif a.cmd == "send":
             send(a.host, a.port, " ".join(a.command), a.wait, log)
         elif a.cmd == "second":

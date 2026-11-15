@@ -20,16 +20,18 @@
 - [ ] Offer `fast_refresh` upstream to ESPHome's epaper_spi, then drop components/z1_epaper
 - [ ] Bit type pictogram (flat, ball, V-bit, drill...) next to the number, once the type is known
 - [ ] Screen preview on the host build (ESPHome `sdl` display) to see the real fonts without hardware
-- [-] ~~Bit type and size per T-number: read the ;@MKR|TOOL header of the running job from the Z1 (FILE_* transfer, header only)~~ dropped: firmware 1.1.3 has no way to read a file (`cat` says not found, `download` is a stub, `progress` unsupported); see docs/Z1-PROTOCOL.md
+- [ ] Bit type and size per T-number: read the ;@MKR|TOOL header of the running job from the Z1 (revived: the download works when sent as a FILE_START frame; the first packet holds the header, see docs/Z1-PROTOCOL.md "Job file")
+- [x] Job file from the Z1: which file plays (0xB7), download once per md5 and count its lines; progress and time left by lines
+- [x] "Almost done" instead of a rounded-up "5 min left" when less than one step is left
 - [x] Progress bar and time left on a long job (from `P:`), and as HA sensors
 - [x] Tool change screen from the moment the Z1 names the bit, through the measuring
-- [ ] Check the time left on a real long job
+- [ ] Check the time left on a real long job (now by lines)
 - [x] Screen redesign: state band (white idle, black busy, red needs you), the bit, useful lines per state, job done screen, clock times (SNTP), overrides in red; no logo on the screen (Ready + last job when idle, "since" when offline)
 - [ ] See on the panel: hold/pause, job done, an override, an alarm
 - [ ] Bit names/types shared with cnc-facing's catalogue (flat, ball, engraving, corn, drill, chamfer)
 - [-] ~~Tool-change screen in the bit's colour~~ dropped: e-paper, and type + size as text says more than a colour
 - [ ] Test: alarm and H: codes, pause/hold, a long job, `progress` (file name, time left)
-- [ ] Job plan: next bit in N min (read the file from the Z1, or get it from cnc-facing)
+- [ ] Job plan: "T2 · next T3 in ~12 min" (note each M6 line during the download), and a redraw a few minutes before the change
 - [ ] Bit life in Home Assistant (cut time per bit)
 
 ## Logo

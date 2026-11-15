@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 import unittest
 
 import z1probe as zp
@@ -168,18 +169,16 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(sum(1 for k, m in log.events if k == "tcp" and "connected" in m), 3)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FakeConsole:
     """Localhost stand-in for the console: answers commands and the framed download."""
 
     FILE = b";@MKR|BEGIN\n;@MKR|TOOL|number=1|name=3.175*12 - FACING\n;@MKR|END\nG21\n"
 
-    def __init__(self) -> None:
+    def __init__(self, playing: bytes = b"|", busy: bool = False) -> None:
         self.srv = socket.create_server(("127.0.0.1", 0))
         self.port = self.srv.getsockname()[1]
+        self.playing = playing
+        self.busy = busy
         self.got: list[tuple[int, bytes]] = []
         threading.Thread(target=self._serve, daemon=True).start()
 
@@ -195,8 +194,13 @@ class FakeConsole:
                 self.got.append((f.ptype, f.payload))
                 if f.ptype == zp.CTRL_MULTI and f.payload.startswith(b"version"):
                     c.sendall(zp.build_frame(zp.NORMAL_INFO, b"version = 1.1.3\r\n"))
-                elif f.ptype == zp.CTRL_MULTI and f.payload.startswith(b"download "):
+                elif f.ptype == zp.FILE_START and self.busy:
+                    c.sendall(zp.build_frame(zp.REFUSED, b"Other client is currently uploading/downloading"))
+                elif f.ptype == zp.FILE_START and f.payload.startswith(b"download "):
                     c.sendall(zp.build_frame(zp.FILE_MD5, b"b66caa6121c39f971ff5d97b5158b57e"))
+                elif f.ptype == zp.JOB_FILE:
+                    c.sendall(zp.build_frame(zp.JOB_FILE, self.playing))
+                # A download inside CTRL_MULTI reaches the motion controller: no answer.
                 elif f.ptype == zp.FILE_VIEW:
                     c.sendall(zp.build_frame(zp.FILE_VIEW, (3).to_bytes(4, "big")))
                 elif f.ptype == zp.FILE_DATA:
@@ -227,6 +231,55 @@ class ConsoleTests(unittest.TestCase):
             z.close()
         self.assertEqual(data, FakeConsole.FILE)
         types = [t for t, _ in z.got]
-        self.assertEqual(types[:3], [zp.CTRL_MULTI, zp.FILE_VIEW, zp.FILE_DATA])
+        self.assertEqual(types[:3], [zp.FILE_START, zp.FILE_VIEW, zp.FILE_DATA])
         self.assertEqual(z.got[0][1], b"download /sd/gcodes/my\x01job.nc\n")  # spaces as 0x01
         self.assertEqual(z.got[2][1], (1).to_bytes(4, "big"))  # only packet 1
+
+    def test_head_cancels_its_own_transfer(self) -> None:
+        z = FakeConsole()
+        try:
+            zp.head("127.0.0.1", z.port, "/sd/gcodes/x.nc", Quiet(), wait=2.0)
+            for _ in range(100):  # the cancel is sent last; let the server read it
+                if z.got and z.got[-1][0] == zp.FILE_CAN:
+                    break
+                time.sleep(0.01)
+        finally:
+            z.close()
+        self.assertEqual(z.got[-1][0], zp.FILE_CAN)
+
+    def test_head_refused_does_not_cancel_the_other_transfer(self) -> None:
+        z = FakeConsole(busy=True)
+        log = Quiet()
+        try:
+            data = zp.head("127.0.0.1", z.port, "/sd/gcodes/x.nc", log, wait=2.0)
+            time.sleep(0.1)
+        finally:
+            z.close()
+        self.assertEqual(data, b"")
+        self.assertEqual([t for t, _ in z.got], [zp.FILE_START])
+        self.assertIn("refused", [k for k, _ in log.events])
+
+    def test_jobfile_while_playing(self) -> None:
+        z = FakeConsole(playing=b"/sd/gcodes/my job.nc|b66caa6121c39f971ff5d97b5158b57e")
+        try:
+            got = zp.jobfile("127.0.0.1", z.port, Quiet())
+        finally:
+            z.close()
+        self.assertEqual(got, ("/sd/gcodes/my job.nc", "b66caa6121c39f971ff5d97b5158b57e"))
+        self.assertEqual(z.got, [(zp.JOB_FILE, b"")])  # an empty JOB_FILE frame
+
+    def test_jobfile_idle(self) -> None:
+        z = FakeConsole(playing=b"|")
+        try:
+            self.assertEqual(zp.jobfile("127.0.0.1", z.port, Quiet()), ("", ""))
+        finally:
+            z.close()
+
+    def test_jobfile_no_answer(self) -> None:
+        z = FakeZ1()  # answers everything with a status, never JOB_FILE
+        self.addCleanup(z.close)
+        self.assertIsNone(zp.jobfile("127.0.0.1", z.port, Quiet(), wait=0.3))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -132,6 +132,51 @@ static void test_progress_and_eta() {
   CHECK(t.job_progress(4000) == -1);  // and this one is short
 }
 
+// The 2026-11-15 tool-change run (docs/Z1-PROTOCOL.md, "Job file"), 14 lines.
+static void test_progress_by_lines() {
+  Tracker t;
+  t.set_target("192.168.1.50", 2222);
+  t.on_status(0, status("<Idle|T:4,1.377,-1>"));
+  CHECK(!t.job_lines_wanted(0));
+  const uint32_t e0 = t.job_epoch();
+  t.on_status(1000, status("<Run|T:4,1.377,-1|P:0,75,1>"));
+  CHECK(t.job_epoch() == e0 + 1 && t.job_lines_wanted(1000));
+  CHECK(t.job_progress(1000) == -1);  // no count yet, and 75 % at the start means a short file
+  t.set_job_lines(e0, 14);            // a stale answer, for the epoch before
+  CHECK(t.job_lines() == 0);
+  t.set_job_lines(t.job_epoch(), 14);
+  CHECK(t.job_lines() == 14 && !t.job_lines_wanted(1000));
+  CHECK(t.job_progress(1000) == 0 && t.job_eta_seconds(1000) == -1);
+  t.on_status(2000, status("<Idle|T:4,1.377,-1|P:7,75,5>"));
+  CHECK(t.job_progress(2000) == 50 && t.job_line(2000) == 7);
+  CHECK(t.job_eta_seconds(2000) == -1);  // only 5 s in
+  t.on_status(3000, status("<Tool|T:4,1.377,2|P:7,79,40>"));
+  CHECK(t.job_epoch() == e0 + 1);  // the same job
+  CHECK(t.job_eta_seconds(3000) == 40);  // 40 s for 7 lines, 7 to go
+  t.on_status(4000, status("<Idle|T:4,1.385,4|P:14,100,91>"));
+  CHECK(t.job_progress(4000) == 99 && t.job_eta_seconds(4000) == 0);  // held below 100 while loaded
+  // The canned fallback reply changes nothing.
+  t.on_status(4500, status("<Idle|T:4,1.385,4|P:1234,50,1200>"));
+  CHECK(t.job_line(4500) == 14 && t.job_seconds(4500) == 91 && t.job_lines() == 14);
+  t.on_status(5000, status("<Idle|T:4,1.385,4>"));  // the job is over
+  CHECK(t.job_lines() == 0 && t.job_progress(5000) == -1);
+  t.on_status(6000, status("<Run|T:4,1.385,-1|P:0,10,1>"));
+  CHECK(t.job_epoch() == e0 + 2 && t.job_lines_wanted(6000));
+  CHECK(t.job_progress(6000) == 10);  // the percentage until the count is in
+}
+
+static void test_job_epoch_after_offline() {
+  Tracker t;
+  t.set_target("192.168.1.50", 2222);
+  t.on_status(0, status("<Run|T:4,1.377,-1|P:100,5,60>"));
+  const uint32_t e = t.job_epoch();
+  t.set_job_lines(e, 1000);
+  for (int i = 0; i < 3; i++) t.on_poll_failed(1000);
+  CHECK(!t.online(70000));
+  t.on_status(80000, status("<Run|T:4,1.377,-1|P:200,10,120>"));
+  CHECK(t.job_epoch() == e + 1 && t.job_lines() == 0);  // ask again which file plays
+}
+
 static void test_wraparound() {
   Tracker t;
   const uint32_t near_wrap = 0xFFFFFF00u;
@@ -203,6 +248,8 @@ int main(int argc, char **argv) {
   test_pending_tool_rules();
   test_newer_source_wins();
   test_progress_and_eta();
+  test_progress_by_lines();
+  test_job_epoch_after_offline();
   test_wraparound();
   test_replay_studio_session(argc > 1 ? argv[1] : "tests/fixtures/studio-session.txt");
   DONE("z1_tracker");

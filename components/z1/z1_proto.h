@@ -15,6 +15,15 @@ namespace z1lib {
 
 inline constexpr uint8_t TYPE_CTRL_SINGLE = 0xA1;  // one real-time byte, '?'
 inline constexpr uint8_t TYPE_STATUS = 0x81;       // "<Idle|...>"
+inline constexpr uint8_t TYPE_REFUSED = 0x91;      // Wi-Fi board: busy, too many clients
+// Answered by the Wi-Fi board itself (docs/Z1-PROTOCOL.md, "Job file").
+inline constexpr uint8_t TYPE_FILE_START = 0xB0;  // "download <path>\n" -> FILE_MD5
+inline constexpr uint8_t TYPE_FILE_MD5 = 0xB1;
+inline constexpr uint8_t TYPE_FILE_VIEW = 0xB2;   // -> u32 packet count, u32 packet size
+inline constexpr uint8_t TYPE_FILE_DATA = 0xB3;   // u32 seq from 1 -> u32 seq + data
+inline constexpr uint8_t TYPE_FILE_END = 0xB4;
+inline constexpr uint8_t TYPE_FILE_CAN = 0xB5;
+inline constexpr uint8_t TYPE_JOB_FILE = 0xB7;    // empty -> "path|md5", "|" when idle
 inline constexpr uint16_t MAX_LEN = 8200;
 inline constexpr uint16_t MACHINE_PORT = 2222;
 inline constexpr uint16_t DISCOVERY_PORT = 3333;
@@ -40,11 +49,60 @@ inline std::vector<uint8_t> build_frame(uint8_t type, const std::string &payload
   return f;
 }
 
-// The status query, the only frame z1mba sends.
+// The status query.
 inline const std::vector<uint8_t> &status_query() {
   static const std::vector<uint8_t> q = build_frame(TYPE_CTRL_SINGLE, "?");
   return q;
 }
+
+inline std::string u32be(uint32_t v) {
+  return std::string{(char) (v >> 24), (char) (v >> 16), (char) (v >> 8), (char) v};
+}
+inline uint32_t u32be(const std::string &s, size_t at = 0) {
+  if (s.size() < at + 4) return 0;
+  const auto *b = (const uint8_t *) s.data() + at;
+  return ((uint32_t) b[0] << 24) | ((uint32_t) b[1] << 16) | ((uint32_t) b[2] << 8) | b[3];
+}
+
+// "download <path>\n" for FILE_START; the board wants spaces as 0x01.
+inline std::string download_request(const std::string &path) {
+  std::string p = path;
+  for (char &c : p)
+    if (c == ' ') c = '\x01';
+  return "download " + p + "\n";
+}
+
+// The JOB_FILE reply: "path|md5", or "|" when nothing plays. False if it has no '|'.
+inline bool parse_job_file(const std::string &text, std::string &path, std::string &md5) {
+  const size_t bar = text.find('|');
+  if (bar == std::string::npos) return false;
+  auto trim = [](std::string v) {
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '\n' || v.back() == '\0')) v.pop_back();
+    size_t i = 0;
+    while (i < v.size() && v[i] == ' ') i++;
+    return v.substr(i);
+  };
+  path = trim(text.substr(0, bar));
+  md5 = trim(text.substr(bar + 1));
+  return true;
+}
+
+// Counts the lines of a file fed in pieces, without keeping it: the newlines,
+// plus one for a last line without a newline.
+class LineCounter {
+ public:
+  void feed(const char *data, size_t n) {
+    for (size_t i = 0; i < n; i++)
+      if (data[i] == '\n') newlines_++;
+    if (n) partial_ = data[n - 1] != '\n';
+  }
+  uint32_t lines() const { return newlines_ + (partial_ ? 1 : 0); }
+  void reset() { newlines_ = 0, partial_ = false; }
+
+ private:
+  uint32_t newlines_ = 0;
+  bool partial_ = false;
+};
 
 struct Frame {
   uint8_t type;
@@ -155,9 +213,11 @@ struct Status {
   int tool = -1;
   float tool_length = NAN;
   int tool_wanted = -1;
-  // P: present only while a file is loaded. The percentage is bytes read into
-  // the planner, not work done (docs/Z1-PROTOCOL.md).
+  // P: present only while a file is loaded. The line is the 1-based file line
+  // of the last motion block run (dwells and M6 don't move it); the percentage
+  // is bytes read into the planner, not work done (docs/Z1-PROTOCOL.md).
   bool has_job = false;
+  uint32_t job_line = 0;
   int job_percent = 0;
   uint32_t job_seconds = 0;
   int halt = 0;   // H:, 0 = none
@@ -215,6 +275,7 @@ inline bool parse_status(const std::string &text, Status &st) {
           if (n >= 3) st.tool_wanted = (int) v[2];
         } else if (key == "P" && n >= 3) {
           st.has_job = true;
+          st.job_line = v[0] > 0 ? (uint32_t) v[0] : 0;
           st.job_percent = (int) v[1];
           st.job_seconds = v[2] > 0 ? (uint32_t) v[2] : 0;
         } else if (key == "H" && n >= 1) {

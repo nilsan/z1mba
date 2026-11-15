@@ -14,7 +14,7 @@ static const char *const TAG = "z1";
 void Z1Component::setup() {}
 
 void Z1Component::dump_config() {
-  ESP_LOGCONFIG(TAG, "Makera Z1 (read-only status)");
+  ESP_LOGCONFIG(TAG, "Makera Z1 (read-only status, job file line count)");
   if (this->tracker_.has_target()) {
     ESP_LOGCONFIG(TAG, "  Host: %s:%u", this->tracker_.ip().c_str(), this->tracker_.port());
   } else {
@@ -63,7 +63,50 @@ void Z1Component::loop() {
     if (!this->client_.start(this->tracker_.ip(), this->tracker_.port(), now)) this->tracker_.on_poll_failed(now);
   }
 
+  this->job_file_(now);
   this->publish_(now);
+}
+
+// Which file the job plays and its line count, once per job (and again after
+// being offline), so progress and time left can go by lines.
+void Z1Component::job_file_(uint32_t now) {
+  auto &t = this->tracker_;
+  if (this->job_.busy()) {
+    switch (this->job_.poll(now)) {
+      case ::z1lib::JobFileClient::Result::OK:
+        ESP_LOGI(TAG, "Job file %s: %u lines%s", this->job_.path().c_str(), (unsigned) this->job_.lines(),
+                 this->job_.downloaded() ? "" : " (counted before)");
+        this->job_md5_ = this->job_.md5();
+        this->job_lines_ = this->job_.lines();
+        t.set_job_lines(this->job_epoch_asked_, this->job_.lines());
+        this->job_epoch_done_ = this->job_epoch_asked_;
+        break;
+      case ::z1lib::JobFileClient::Result::IDLE:
+        ESP_LOGD(TAG, "Job file: the Z1 says nothing is playing; asking again soon");
+        this->job_backoff_ = 5000;
+        break;
+      case ::z1lib::JobFileClient::Result::FAILED:
+        ESP_LOGW(TAG, "Job file %s: %s", this->job_.path().c_str(), this->job_.error().c_str());
+        if (this->job_.give_up()) {
+          this->job_epoch_done_ = this->job_epoch_asked_;  // progress stays on the percentage
+        } else {
+          this->job_backoff_ = this->job_.refused() ? 15000 : 30000;  // don't fight Studio
+        }
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+  if (!t.job_lines_wanted(now) || t.job_epoch() == this->job_epoch_done_) return;
+  if (this->job_backoff_ && now - this->job_tried_at_ < this->job_backoff_) return;
+  this->job_epoch_asked_ = t.job_epoch();
+  this->job_tried_at_ = now;
+  this->job_backoff_ = 0;
+  if (!this->job_.start(t.ip(), t.port(), now, this->job_md5_, this->job_lines_)) {
+    ESP_LOGW(TAG, "Job file: %s", this->job_.error().c_str());
+    this->job_backoff_ = 30000;
+  }
 }
 
 static void pub(sensor::Sensor *s, float v) {

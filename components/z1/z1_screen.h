@@ -35,7 +35,7 @@ struct View {
   int tool = -1;          // in the spindle; -1 none, or measuring the new one
   int wanted = -1;        // the bit to load, at a tool change
   int job_minutes = -1;   // rounded down to the step; -1 without a job
-  int left_minutes = -1;  // time left, rounded up to the step; -1 unknown
+  int left_minutes = -1;  // time left, rounded up to the step; 0 less than one step; -1 unknown
   int progress = -1;      // 0-100; -1 unknown (a short file, or no job)
   int halt = 0;
   int rpm = -1;           // spindle, rounded to 100; -1 unknown, 0 stopped
@@ -70,7 +70,9 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
     v.job_minutes = static_cast<int>(t.job_seconds(now) / 60) / step * step;
     v.progress = t.job_progress(now);
     const int left = t.job_eta_seconds(now);
-    if (left >= 0) v.left_minutes = std::max(1, (left + 59) / 60 + step - 1) / step * step;
+    // Less than one step left reads "Almost done": rounded up it would always
+    // say a whole step, however close the end is.
+    if (left >= 0) v.left_minutes = left < step * 60 ? 0 : ((left + 59) / 60 + step - 1) / step * step;
     const int rpm = t.spindle_rpm(now);
     v.rpm = rpm < 0 ? -1 : (rpm + 50) / 100 * 100;
     v.feed_pct = t.feed_override(now);
@@ -236,7 +238,8 @@ inline Content compose(const View &v) {
       const auto add = [&](Line l) {
         if (n < 3) c.lines[n++] = l;
       };
-      if (v.left_minutes >= 0) add({minutes_text(v.left_minutes) + " left", Size::MEDIUM});
+      if (v.left_minutes > 0) add({minutes_text(v.left_minutes) + " left", Size::MEDIUM});
+      if (v.left_minutes == 0) add({"Almost done", Size::MEDIUM});
       if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%", Size::SMALL, Ink::ACCENT});
       if (v.spindle_pct != 100)
         add({"Spindle override " + std::to_string(v.spindle_pct) + "%", Size::SMALL, Ink::ACCENT});

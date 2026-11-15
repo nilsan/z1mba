@@ -61,7 +61,23 @@ class Tracker {
     return true;
   }
 
-  void on_status(uint32_t now, const Status &st) {
+  void on_status(uint32_t now, const Status &reply) {
+    Status st = reply;
+    // The Wi-Fi board's canned fallback reply: keep the job fields we had.
+    if (st.has_job && st.job_line == 1234 && st.job_percent == 50 && st.job_seconds == 1200 && have_status_) {
+      st.has_job = status_.has_job;
+      st.job_line = status_.job_line;
+      st.job_percent = status_.job_percent;
+      st.job_seconds = status_.job_seconds;
+    }
+    // A job started, or we are back after being away: which file it plays is
+    // to be asked again. The line count belongs to one job.
+    const bool back = !have_status_ || fails_ >= cfg_.fails_offline;
+    if (st.has_job && (back || !status_.has_job)) {
+      job_epoch_++;
+      job_lines_ = 0;
+    }
+    if (!st.has_job) job_lines_ = 0;
     track_progress_(st);
     status_ = st;
     have_status_ = true;
@@ -133,19 +149,42 @@ class Tracker {
   bool job_active(uint32_t now) const { return online(now) && have_status_ && status_.has_job; }
   uint32_t job_seconds(uint32_t now) const { return job_active(now) ? status_.job_seconds : 0; }
   int job_percent(uint32_t now) const { return job_active(now) ? status_.job_percent : 0; }
-  // How far the job is, 0-100, or -1 when that cannot be told. Studio streams
-  // the job and the percentage counts bytes sent, while the Z1 buffers about
-  // 224 lines ahead: on a short file it reads 60-90 % from the first second and
-  // means nothing, on a long one it follows the cutting closely. So it only
-  // counts when the first reading of the job was low.
-  int job_progress(uint32_t now) const {
-    return job_active(now) && prog_known_ && prog_p0_ <= PROGRESS_FIRST_MAX ? status_.job_percent : -1;
+  // The job file's line count, from the component's JobFileClient. Each job
+  // (and each return after being offline) has a new epoch; a count only lands
+  // in the epoch it was asked for, so a late answer can't stick to the next job.
+  uint32_t job_epoch() const { return job_epoch_; }
+  bool job_lines_wanted(uint32_t now) const { return job_active(now) && job_lines_ == 0; }
+  void set_job_lines(uint32_t epoch, uint32_t lines) {
+    if (epoch == job_epoch_ && have_status_ && status_.has_job) job_lines_ = lines;
   }
-  // Seconds left, or -1: the rate since the first reading, once it has run a
-  // while. The job clock stops during a tool change, so the wait for the
-  // button does not count as cutting time.
+  uint32_t job_lines() const { return job_lines_; }
+  uint32_t job_line(uint32_t now) const { return job_active(now) ? status_.job_line : 0; }
+
+  // How far the job is, 0-100, or -1 when that cannot be told.
+  // With the file's line count: the line of the last move out of the total,
+  // held below 100 until the job ends. Without it, the percentage, which counts
+  // bytes read while the Z1 reads up to 224 lines ahead: on a short file it
+  // reads 60-90 % from the first second and means nothing, on a long one it
+  // follows the cutting. So that only counts when the first reading was low.
+  int job_progress(uint32_t now) const {
+    if (!job_active(now)) return -1;
+    if (job_lines_ > 0) {
+      const uint64_t pct = static_cast<uint64_t>(status_.job_line) * 100 / job_lines_;
+      return static_cast<int>(pct > 99 ? 99 : pct);
+    }
+    return prog_known_ && prog_p0_ <= PROGRESS_FIRST_MAX ? status_.job_percent : -1;
+  }
+  // Seconds left, or -1. The job clock stops during a tool change, so the wait
+  // for the button does not count as cutting time. With the line count: the
+  // time per line so far, times the lines left. Without it: the rate of the
+  // percentage since the first reading, once it has run a while.
   int job_eta_seconds(uint32_t now) const {
     if (job_progress(now) < 0) return -1;
+    if (job_lines_ > 0) {
+      const uint32_t line = status_.job_line < job_lines_ ? status_.job_line : job_lines_;
+      if (line == 0 || status_.job_seconds < ETA_LINES_MIN_SECONDS) return -1;
+      return static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (job_lines_ - line) / line);
+    }
     const uint32_t dt = status_.job_seconds - prog_t0_;
     const int dp = status_.job_percent - prog_p0_;
     if (dt < ETA_MIN_SECONDS || dp < ETA_MIN_PERCENT) return -1;
@@ -167,6 +206,7 @@ class Tracker {
   static constexpr int PROGRESS_FIRST_MAX = 20;  // % at the first reading: the file is long enough
   static constexpr uint32_t ETA_MIN_SECONDS = 120;
   static constexpr int ETA_MIN_PERCENT = 2;
+  static constexpr uint32_t ETA_LINES_MIN_SECONDS = 30;  // the first moves say little about the rest
 
   // The first reading of each job, which the rate is measured from.
   void track_progress_(const Status &st) {
@@ -181,6 +221,7 @@ class Tracker {
     }
   }
 
+  uint32_t job_epoch_ = 0, job_lines_ = 0;
   bool prog_known_ = false;
   uint32_t prog_t0_ = 0;
   int prog_p0_ = 0;

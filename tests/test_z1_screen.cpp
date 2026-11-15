@@ -197,6 +197,11 @@ static void test_compose() {
   }));
   CHECK(c.corner == "1h 05" && c.progress == 40);
   CHECK(c.lines[0].text == "35 min left" && c.lines[1].text == "done about 15:10" && c.lines[2].text == "12000 rpm");
+  c = compose(with(view(Mode::JOB, 4, -1, 65), [](View &v) {
+    v.progress = 95;
+    v.left_minutes = 0;
+  }));
+  CHECK(c.lines[0].text == "Almost done" && c.lines[0].size == Size::MEDIUM);
   c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) {
     v.feed_pct = 150;
     v.rpm = 12000;
@@ -254,6 +259,16 @@ static void test_make_view() {
   v = make_view(l, 2);
   CHECK(v.progress == 6 && v.left_minutes == 190);
   CHECK(make_view(l, 2, 1).left_minutes == 188);
+
+  // The 2026-11-15 run after the last tool change: 70 s for 7 of 14 lines, so
+  // about 70 s left. Rounded up that read "5 min"; less than a step is "Almost done".
+  Tracker s;
+  s.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
+  s.set_job_lines(s.job_epoch(), 14);
+  s.on_status(1, status("<Run|T:4,1.4,4|P:7,83,70>"));
+  CHECK(s.job_eta_seconds(1) == 70);
+  CHECK(make_view(s, 2).left_minutes == 0);
+  CHECK(make_view(s, 2, 1).left_minutes == 2);  // a 1-minute step still rounds up
 
   t.on_status(50, status("<Tool|T:4,1.423,2|P:0,60,800>"));
   v = make_view(t, 60);
