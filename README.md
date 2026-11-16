@@ -60,6 +60,7 @@ Optional: see [Without Home Assistant](#without-home-assistant).
 | Tool / Next tool | the bit in the spindle; the bit the machine wants (empty when none is pending) |
 | Tool name / Next tool name | the bit's name from the job file's tool table (empty without one); the next one is the pending bit, or the job's next tool change |
 | Next tool change | seconds to the job's next tool change by its lines; 0 during one |
+| Bit check | the job's bits against your [bit list](#bit-list): `OK`, or what differs (`T22 Flat 3.175 mm, list: Corn 2 mm; T64 not listed`); empty without a list |
 | Tool change | on while the machine waits for the front button |
 | Job active, Job time | a file is loaded; seconds of machining (the clock stops at a tool change) |
 | Job progress, Time left | from the line the job is on out of the file's lines (see [Screen](#screen)) |
@@ -200,6 +201,40 @@ z1:
 ```
 
 Then build and flash that file instead: `esphome run z1mba.local.yaml`.
+
+### Bit list
+
+Optional. In MakeraCAM you type each tool's T-number yourself, so you can give every bit
+a fixed number: T32 is always the 3.175 mm single flute. Tell z1mba your numbers, and it
+checks each job against them:
+
+- at a tool change, and while the bit cuts, a red line when the job file names another bit
+  than the list (`list: 1-flute 3.175`), or a number the list doesn't have
+  (`not in the bit list`): a typo in the CAM;
+- the **Bit check** entity says the same for the whole job, as soon as the file is read;
+- a job file without a tool table still gets the bit's name and pictogram from the list.
+
+The job file's type is often vaguer than the list's (Makera calls corn and single flute
+bits "Flat End" and chamfers "Engraving"), so a flat end in the file agrees with a single
+flute, corn or bull nose in the list; sizes must agree within 0.05 mm. V-bits and chamfers
+are checked by angle and tip.
+
+```yaml
+# bits.local.yaml, included as a package from z1mba.local.yaml:
+#   packages:
+#     bits: !include bits.local.yaml
+z1:
+  bits_free_below: 10   # T1-T9 for one-off bits: no "not in the bit list"
+  bits:
+    - {t: 11, kind: drill, d: 1, name: "Twist drill 1 mm"}
+    - {t: 22, kind: corn, d: 2}
+    - {t: 25, kind: chamfer, angle: 90}
+    - {t: 32, kind: single-flute, d: 3.175}
+    - {t: 51, kind: v-bit, angle: 30, tip: 0.2}
+```
+
+Kinds: `flat`, `single-flute`, `ball`, `bull-nose`, `corn`, `v-bit`, `chamfer`, `drill`,
+`thread-mill`. `d` is the cutting diameter in mm, `angle` the included angle.
 
 To try it without an ESP32, run the same component as a Linux program on a PC on the same
 LAN as the Z1. It logs state changes to the terminal:

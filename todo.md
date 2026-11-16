@@ -35,6 +35,8 @@
 - [x] See on the panel: the pictograms and bit names with gcode/z1mba-bits.nc
 - [ ] See on a real job: "next T3 in N min" and the time left by lines
 - [ ] Bit life in Home Assistant (cut time per bit)
+- [x] Bit list: fixed tool numbers per bit (from the parts inventory), checked against each job's tool table; warning on the screen and a Bit check entity
+- [ ] See on the panel: a job with a wrong T-number (bit list warning)
 
 ## Logo
 - [ ] Zimba silhouette from open elevation data (pick the viewing direction), simplified SVG

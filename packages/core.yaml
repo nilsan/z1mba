@@ -32,6 +32,9 @@ z1:
     name: Next tool name
   next_tool_change:
     name: Next tool change
+  # Needs a bit list (bits:, README "Bit list"); empty without one.
+  bit_check:
+    name: Bit check
   tool_length:
     name: Tool length
   job_time:

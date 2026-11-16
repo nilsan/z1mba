@@ -223,6 +223,34 @@ static const std::vector<std::pair<std::string, View>> &states() {
                                   v.bit = BitType::CORN;
                                   v.bit_label = "Corn 2 mm";
                                 })},
+      // With a bit list: the job file names another bit than the list, or a number not in it.
+      {"tool-change-mismatch", with(view(Mode::TOOL_CHANGE, 22, 32, 20),
+                                    [](View &v) {
+                                      v.bit = BitType::CORN;
+                                      v.bit_label = "Corn 2 mm";
+                                      v.check = BitCheck::MISMATCH;
+                                      v.listed_label = "1-flute 3.175 mm";
+                                      v.since_clock = 14 * 60 + 21;
+                                    })},
+      {"tool-change-unlisted", with(view(Mode::TOOL_CHANGE, 22, 64, 20),
+                                    [](View &v) { v.check = BitCheck::UNLISTED; })},
+      {"measuring-mismatch", with(view(Mode::TOOL_CHANGE, -1, 32, 20),
+                                  [](View &v) {
+                                    v.bit = BitType::CORN;
+                                    v.bit_label = "Corn 2 mm";
+                                    v.check = BitCheck::MISMATCH;
+                                    v.listed_label = "1-flute 3.175 mm";
+                                  })},
+      {"job-mismatch", with(view(Mode::JOB, 32, -1, 25),
+                            [](View &v) {
+                              v.bit = BitType::CORN;
+                              v.bit_label = "Corn 2 mm";
+                              v.check = BitCheck::MISMATCH;
+                              v.listed_label = "1-flute 3.175 mm";
+                              v.progress = 40;
+                              v.left_minutes = 35;
+                              v.finish_clock = 15 * 60 + 10;
+                            })},
   };
   return s;
 }
@@ -233,6 +261,25 @@ static void test_tool_label() {
   CHECK(tool_label(12) == "T12");
   CHECK(tool_label(0) == "Probe" && tool_label(9999) == "Probe");
   CHECK(tool_label(8888) == "Laser");
+}
+
+static void test_compose_bit_check() {
+  View v = with(view(Mode::JOB, 32, -1, 25), [](View &x) {
+    x.check = BitCheck::MISMATCH;
+    x.listed_label = "1-flute 3.175 mm";
+    x.feed_pct = 150;
+  });
+  Content c = compose(v);
+  // After the override, before the rest; red.
+  CHECK(c.lines[0].text == "Feed override 150%" && c.lines[1].text == "list: 1-flute 3.175");
+  CHECK(c.lines[1].ink == Ink::ACCENT);
+  v.check = BitCheck::OK;
+  c = compose(v);
+  CHECK(c.lines[1].text.empty());
+  // A changed check redraws.
+  View a = v, b = v;
+  b.check = BitCheck::UNLISTED;
+  CHECK(Refresher::matters(a, b));
 }
 
 static void test_compose() {
@@ -422,6 +469,44 @@ static void test_make_view() {
   // The wanted field is never reset: a later job with a bit in the spindle is a job.
   r.on_status(10, status("<Idle|T:2,1.380,2>"));
   CHECK(make_view(r, 11).mode == Mode::IDLE);
+
+  // A bit list: T2 listed as a 1 mm drill agrees with the file; T4 listed as a
+  // 3.175 mm single flute names T4 when the file doesn't; T7 is not listed.
+  {
+    Tracker k;
+    ListedBit d2;
+    d2.number = 2;
+    d2.type = BitType::DRILL;
+    d2.diameter = 1;
+    k.bit_list().add(d2);
+    ListedBit s4;
+    s4.number = 4;
+    s4.type = BitType::SINGLE_FLUTE;
+    s4.diameter = 3.175f;
+    k.bit_list().add(s4);
+    k.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
+    k.set_job_plan(k.job_epoch(), lines_plan(14, {{9, 2}, {11, 7}}, {drill}));
+    v = make_view(k, 1);
+    CHECK(v.mode == Mode::JOB && v.bit == BitType::SINGLE_FLUTE && v.bit_label == "1-flute 3.175 mm");
+    CHECK(v.check == BitCheck::OK);
+    k.on_status(2, status("<Tool|T:4,1.4,2|P:7,79,700>"));
+    v = make_view(k, 3);
+    CHECK(v.check == BitCheck::OK && compose(v).lines[2].text == "press the button");
+    k.on_status(4, status("<Tool|T:2,1.4,7|P:10,79,900>"));
+    v = make_view(k, 5);
+    CHECK(v.check == BitCheck::UNLISTED && compose(v).lines[2].text == "not in the bit list");
+    CHECK(compose(v).lines[2].ink == Ink::ACCENT);
+    k.bit_list().set_free_below(10);
+    CHECK(make_view(k, 5).check == BitCheck::NONE);
+    // The file says T2 is a 1 mm drill; a list saying 2 mm differs.
+    d2.diameter = 2;
+    k.bit_list().add(d2);
+    k.on_status(6, status("<Tool|T:4,1.4,2|P:7,79,700>"));
+    v = make_view(k, 7);
+    CHECK(v.check == BitCheck::MISMATCH && v.listed_label == "Drill 2 mm");
+    const Content c = compose(v);
+    CHECK(c.lines[1].text == "insert Drill 1 mm" && c.lines[2].text == "list: Drill 2");
+  }
 
   t.on_status(90, status("<Alarm|T:2,1.1,2|P:0,60,800|H:1>"));
   CHECK(make_view(t, 100).mode == Mode::ALARM && make_view(t, 100).halt == 1);
@@ -615,6 +700,7 @@ int main(int argc, char **argv) {
 
   test_tool_label();
   test_compose();
+  test_compose_bit_check();
   test_make_view();
   test_journal();
   test_refresher();

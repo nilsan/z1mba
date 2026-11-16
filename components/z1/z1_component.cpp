@@ -20,6 +20,8 @@ void Z1Component::dump_config() {
   } else {
     ESP_LOGCONFIG(TAG, "  Host: found from its UDP %u announcement", ::z1lib::DISCOVERY_PORT);
   }
+  if (!this->tracker_.bit_list().empty())
+    ESP_LOGCONFIG(TAG, "  Bit list: %u tool numbers", (unsigned) this->tracker_.bit_list().size());
 }
 
 void Z1Component::loop() {
@@ -84,6 +86,9 @@ void Z1Component::job_file_(uint32_t now) {
         for (const auto &tool : this->job_plan_.tools)
           ESP_LOGD(TAG, "  T%d: %s (%s)", tool.number, ::z1lib::bit_label(tool).c_str(), tool.name.c_str());
         t.set_job_plan(this->job_epoch_asked_, this->job_plan_);
+        this->bit_check_ = t.bit_list().check_job(this->job_plan_);
+        if (!this->bit_check_.empty() && this->bit_check_ != "OK")
+          ESP_LOGW(TAG, "Bit list: %s", this->bit_check_.c_str());
         this->job_epoch_done_ = this->job_epoch_asked_;
         break;
       case ::z1lib::JobFileClient::Result::IDLE:
@@ -151,6 +156,8 @@ void Z1Component::publish_(uint32_t now) {
   const auto *coming = t.tool_info(named_next);
   pub(this->tool_name_ts_, in != nullptr ? in->name : "");
   pub(this->next_tool_name_ts_, coming != nullptr ? coming->name : "");
+  if (!t.job_active(now)) this->bit_check_.clear();
+  pub(this->bit_check_ts_, this->bit_check_);
   pub(this->next_change_s_, next >= 0 ? 0.0f : next_change.seconds >= 0 ? (float) next_change.seconds : NAN);
   // One log line per change of what matters at the machine.
   const std::string summary = std::string(online ? ::z1lib::state_name(t.state(now)) : "Offline") +

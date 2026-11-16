@@ -48,13 +48,16 @@ struct View {
   bool stopped = false;   // the last job ended in an alarm
   // The big bit (the one to load at a tool change), from the job file's tool table.
   BitType bit = BitType::UNKNOWN;
-  std::string bit_label;  // "Flat 2 mm"; empty when the file has no table
+  std::string bit_label;  // "Flat 2 mm"; from the bit list when the file has no table; else empty
+  // The big bit against your bit list (z1_bits.h), and the list's bit when they differ.
+  BitCheck check = BitCheck::NONE;
+  std::string listed_label;
   int next_tool = -1;     // the job's next tool change; -1 none or not known
   int next_minutes = -1;  // until then, rounded up to the step; 0 less than a step; -1 unknown
 
   bool operator==(const View &o) const {
     return mode == o.mode && state == o.state && tool == o.tool && wanted == o.wanted && bit == o.bit &&
-           bit_label == o.bit_label && next_tool == o.next_tool && next_minutes == o.next_minutes &&
+           bit_label == o.bit_label && check == o.check && listed_label == o.listed_label && next_tool == o.next_tool && next_minutes == o.next_minutes &&
            job_minutes == o.job_minutes && left_minutes == o.left_minutes && progress == o.progress &&
            halt == o.halt && rpm == o.rpm && feed_pct == o.feed_pct && spindle_pct == o.spindle_pct &&
            finish_clock == o.finish_clock && since_clock == o.since_clock && done_minutes == o.done_minutes &&
@@ -109,18 +112,27 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
   }
   // The next change only while cutting or paused; at a tool change, that one is the news.
   if (v.mode != Mode::JOB && v.mode != Mode::PAUSED) v.next_tool = v.next_minutes = -1;
-  // The big bit's type and size, when the job file names it.
+  // The big bit's type and size, when the job file or the bit list names it.
   const int big = v.mode == Mode::TOOL_CHANGE ? v.wanted : v.tool;
+  const ListedBit *listed = big > 0 ? t.bit_list().find(big) : nullptr;
   if (const ToolInfo *info = t.tool_info(big)) {
     v.bit = info->type;
     v.bit_label = bit_label(*info);
+  } else if (listed != nullptr) {
+    v.bit = listed->type;
+    v.bit_label = bit_label(listed->as_tool());
   } else if (big == 0 || big == 9999) {
     v.bit = BitType::PROBE;
   } else if (big == 8888) {
     v.bit = BitType::LASER;
   }
+  if (v.mode == Mode::TOOL_CHANGE || v.mode == Mode::JOB || v.mode == Mode::PAUSED) {
+    v.check = t.bit_check(big);
+    if (v.check == BitCheck::MISMATCH) v.listed_label = bit_label(listed->as_tool());
+  }
   return v;
 }
+
 
 // The View plus what the Tracker alone cannot say: that a job has just ended
 // (and how long it took), and the clock times things happened at. clock_s is
@@ -224,6 +236,19 @@ struct Content {
   int progress = -1;  // a bar along the bottom, 0-100; -1 none
 };
 
+// A red line when the bit is not what your bit list says; empty text when it is.
+inline Line bit_check_line(const View &v) {
+  if (v.check == BitCheck::MISMATCH) {
+    // Without " mm": the line beside a two-digit number is short, and the bit
+    // above it already says mm.
+    std::string what = v.listed_label;
+    if (what.size() > 3 && what.compare(what.size() - 3, 3, " mm") == 0) what.resize(what.size() - 3);
+    return {"list: " + what, Size::SMALL, Ink::ACCENT};
+  }
+  if (v.check == BitCheck::UNLISTED) return {"not in the bit list", Size::SMALL, Ink::ACCENT};
+  return {};
+}
+
 inline Content compose(const View &v) {
   Content c;
   const std::string elapsed = v.job_minutes >= 0 ? minutes_text(v.job_minutes) : "";
@@ -268,6 +293,7 @@ inline Content compose(const View &v) {
       if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%", Size::SMALL, Ink::ACCENT});
       if (v.spindle_pct != 100)
         add({"Spindle override " + std::to_string(v.spindle_pct) + "%", Size::SMALL, Ink::ACCENT});
+      if (v.check == BitCheck::MISMATCH || v.check == BitCheck::UNLISTED) add(bit_check_line(v));
       if (v.next_tool >= 0) {
         const std::string when = v.next_minutes > 0   ? " in " + minutes_text(v.next_minutes)
                                  : v.next_minutes == 0 ? " soon"
@@ -295,6 +321,7 @@ inline Content compose(const View &v) {
       if (v.tool < 0 && v.wanted >= 0) {
         c.lines[0] = {"Measuring", Size::MEDIUM};
         c.lines[1] = v.bit_label.empty() ? Line{"the new bit"} : Line{v.bit_label, Size::MEDIUM};
+        c.lines[2] = bit_check_line(v);
       } else {
         if (v.tool >= 0 && v.tool != v.wanted) c.lines[0] = {"Remove " + tool_label(v.tool), Size::MEDIUM};
         // The bit's type and size say more than its number, which is big already:
@@ -302,7 +329,9 @@ inline Content compose(const View &v) {
         if (v.wanted < 0) c.lines[1] = {"insert the next bit"};
         else if (v.bit_label.empty()) c.lines[1] = {"insert " + tool_label(v.wanted)};
         else c.lines[1] = {"insert " + v.bit_label, Size::MEDIUM};
-        c.lines[2] = {"press the button"};
+        // A bit that is not what the list says matters more than the button.
+        const Line warn = bit_check_line(v);
+        c.lines[2] = warn.text.empty() ? Line{"press the button"} : warn;
       }
       break;
     case Mode::ALARM:
@@ -574,7 +603,7 @@ class Refresher {
     const bool soon_a = a.next_tool >= 0 && a.next_minutes == 0, soon_b = b.next_tool >= 0 && b.next_minutes == 0;
     return a.mode != b.mode || a.tool != b.tool || a.wanted != b.wanted || a.halt != b.halt ||
            a.feed_pct != b.feed_pct || a.spindle_pct != b.spindle_pct || a.bit != b.bit ||
-           a.bit_label != b.bit_label || a.next_tool != b.next_tool || soon_a != soon_b;
+           a.bit_label != b.bit_label || a.check != b.check || a.next_tool != b.next_tool || soon_a != soon_b;
   }
 
   bool due(const View &v, uint32_t now) {

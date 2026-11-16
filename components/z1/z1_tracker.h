@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 
+#include "z1_bits.h"
 #include "z1_job.h"
 #include "z1_proto.h"
 
@@ -166,6 +167,11 @@ class Tracker {
   // What the job file's tool table says about a bit, or nullptr.
   const ToolInfo *tool_info(int number) const { return number < 0 ? nullptr : plan_.tool(number); }
 
+  // Your fixed tool numbers, from the config (z1_bits.h); empty without one.
+  BitList &bit_list() { return bits_; }
+  const BitList &bit_list() const { return bits_; }
+  BitCheck bit_check(int number) const { return bits_.check(number, tool_info(number)); }
+
   // The next tool change of the job: the first M6 after the line the job is on
   // that asks for another bit than the one in the spindle. tool -1: none
   // (no plan, or no more changes). seconds -1: not known yet (the rate is
@@ -254,6 +260,7 @@ class Tracker {
 
   uint32_t job_epoch_ = 0;
   JobPlan plan_;
+  BitList bits_;
   bool prog_known_ = false;
   uint32_t prog_t0_ = 0;
   int prog_p0_ = 0;

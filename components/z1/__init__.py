@@ -41,6 +41,42 @@ CONF_ALARM = "alarm"
 CONF_TOOL_NAME = "tool_name"
 CONF_NEXT_TOOL_NAME = "next_tool_name"
 CONF_NEXT_TOOL_CHANGE = "next_tool_change"
+CONF_BIT_CHECK = "bit_check"
+CONF_BITS = "bits"
+CONF_BITS_FREE_BELOW = "bits_free_below"
+
+# Your bit list's kinds, and the z1lib::BitType each one is.
+BIT_KINDS = {
+    "flat": "FLAT",
+    "single-flute": "SINGLE_FLUTE",
+    "ball": "BALL",
+    "bull-nose": "BULL",
+    "corn": "CORN",
+    "v-bit": "VBIT",
+    "chamfer": "CHAMFER",
+    "drill": "DRILL",
+    "thread-mill": "THREAD",
+}
+BIT_SCHEMA = cv.Schema(
+    {
+        cv.Required("t"): cv.int_range(min=1, max=8887),
+        cv.Required("kind"): cv.one_of(*BIT_KINDS, lower=True),
+        cv.Optional("d"): cv.positive_float,
+        cv.Optional("angle"): cv.positive_float,
+        cv.Optional("tip"): cv.positive_float,
+        cv.Optional("name", default=""): cv.string,
+    }
+)
+
+
+def _unique_numbers(bits):
+    seen = set()
+    for b in bits:
+        if b["t"] in seen:
+            raise cv.Invalid(f"T{b['t']} is listed twice")
+        seen.add(b["t"])
+    return bits
+
 
 z1_ns = cg.esphome_ns.namespace("z1")
 Z1Component = z1_ns.class_("Z1Component", cg.Component)
@@ -51,6 +87,8 @@ TEXT_SENSORS = {
     # From the job file's tool table (as the CAM named the bit); empty without one.
     CONF_TOOL_NAME: text_sensor.text_sensor_schema(icon="mdi:screwdriver"),
     CONF_NEXT_TOOL_NAME: text_sensor.text_sensor_schema(icon="mdi:swap-horizontal"),
+    # The job's bits against your bit list: "OK", or what differs; empty without a list.
+    CONF_BIT_CHECK: text_sensor.text_sensor_schema(icon="mdi:clipboard-check-outline"),
     CONF_MACHINE_IP: text_sensor.text_sensor_schema(
         icon="mdi:ip-network", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
     ),
@@ -99,6 +137,11 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_PORT, default=2222): cv.port,
         # Only follow this machine (e.g. Makera_Z1_000000) when there is more than one.
         cv.Optional(CONF_MACHINE_NAME): cv.string_strict,
+        # Your fixed tool numbers (README, "Bit list"): warns when a job's
+        # T-number names another bit, and names bits the job file doesn't.
+        cv.Optional(CONF_BITS): cv.All(cv.ensure_list(BIT_SCHEMA), _unique_numbers),
+        # Numbers below this are for one-off bits: no "not in the bit list".
+        cv.Optional(CONF_BITS_FREE_BELOW, default=0): cv.int_range(min=0, max=8888),
         **{cv.Optional(k): v for k, v in TEXT_SENSORS.items()},
         **{cv.Optional(k): v for k, v in SENSORS.items()},
         **{cv.Optional(k): v for k, v in BINARY_SENSORS.items()},
@@ -113,6 +156,10 @@ async def to_code(config):
         cg.add(var.set_host(str(config[CONF_HOST]), config[CONF_PORT]))
     if CONF_MACHINE_NAME in config:
         cg.add(var.set_machine_name(config[CONF_MACHINE_NAME]))
+    for b in config.get(CONF_BITS, []):
+        kind = cg.RawExpression(f"::z1lib::BitType::{BIT_KINDS[b['kind']]}")
+        cg.add(var.add_bit(b["t"], kind, b.get("d", 0.0), b.get("angle", 0.0), b.get("tip", 0.0), b["name"]))
+    cg.add(var.set_bits_free_below(config[CONF_BITS_FREE_BELOW]))
     for key in TEXT_SENSORS:
         if key in config:
             ts = await text_sensor.new_text_sensor(config[key])
