@@ -133,7 +133,18 @@ static void test_no_table_and_edge_cases() {
   CHECK(bit_type_from("3.175*22mm ball nose") == BitType::BALL);
 }
 
+// The bits in the order the job loads them: an M6 for the bit already loaded is no step.
+static void test_steps() {
+  JobPlan p;
+  p.changes = {{3, 1}, {40, 1}, {90, 2}, {120, 1}, {150, 1}};
+  const auto s = p.steps();
+  CHECK(s.size() == 3);
+  CHECK(s[0].tool == 1 && s[0].line == 3 && s[1].tool == 2 && s[1].line == 90 && s[2].tool == 1 && s[2].line == 120);
+  CHECK(JobPlan{}.steps().empty());
+}
+
 int main() {
+  test_steps();
   test_makera_table_and_changes();
   test_fed_in_pieces();
   test_fusion_table();

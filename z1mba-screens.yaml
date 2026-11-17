@@ -1,0 +1,12 @@
+# A tour of every screen z1mba draws (components/z1/z1_screen_samples.h), one
+# after another on the real display, each held 3 s once drawn; the log names
+# each one. For checking a layout or a new display, not for the machine.
+#   esphome run z1mba-screens.yaml
+packages:
+  base: !include z1mba-standalone.yaml
+
+z1_screen:
+  tour: 3s
+
+logger:
+  level: DEBUG

@@ -23,4 +23,4 @@ esphome:
   # that ship behaviour (patch: fix, minor: feature).
   project:
     name: nilsan.z1mba
-    version: "0.6.0"
+    version: "0.7.0"

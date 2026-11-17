@@ -188,11 +188,18 @@ class Tracker {
     for (const auto &c : plan_.changes) {
       if (c.line <= line || c.tool == in) continue;
       n.tool = c.tool;
-      if (line > 0 && status_.job_seconds >= ETA_LINES_MIN_SECONDS)
-        n.seconds = static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (c.line - line) / line);
+      n.seconds = seconds_to_line(now, c.line);
       break;
     }
     return n;
+  }
+  // Seconds until the job gets to `target`, at the time per line so far; 0 when
+  // it is there; -1 when not known yet.
+  int seconds_to_line(uint32_t now, uint32_t target) const {
+    const uint32_t line = job_line(now);
+    if (line == 0 || status_.job_seconds < ETA_LINES_MIN_SECONDS) return -1;
+    if (target <= line) return 0;
+    return static_cast<int>(static_cast<uint64_t>(status_.job_seconds) * (target - line) / line);
   }
 
   // How far the job is, 0-100, or -1 when that cannot be told.

@@ -83,6 +83,14 @@ struct JobPlan {
       if (t.number == number) return &t;
     return nullptr;
   }
+  // The bits in the order the job loads them: its M6 lines, without one that
+  // asks again for the bit already loaded.
+  std::vector<ToolChangeAt> steps() const {
+    std::vector<ToolChangeAt> s;
+    for (const auto &c : changes)
+      if (s.empty() || s.back().tool != c.tool) s.push_back(c);
+    return s;
+  }
   void clear() {
     lines = 0;
     tools.clear();

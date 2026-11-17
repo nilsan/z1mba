@@ -84,24 +84,34 @@ No wiring to the Z1 is needed.
 E-paper suits the job: the picture only has to change when the machine does, it is
 readable in any light, and it keeps the last picture without power.
 
-The screen is made to be read from across the room. The band at the top says what the
-machine is doing by its colour alone: white when idle, black when it is running or has
-just finished, red when it needs you (a tool change, a hold or pause, an alarm). Under it
-the bit is the big text, and beside it what is useful in that state:
+The screen is made to be read from across the room, and says what the machine is doing
+by its look alone: a white band when idle, a black band while it runs or waits for you,
+red when it is critical (an alarm) or done. Under the band the bit is the big text (white
+in a black box when it is the one to load), and beside it, in black on white, what is
+useful in that state. Small white text on black, and red on black, read poorly on
+e-paper, so neither is used.
 
-| State | Band | Beside the bit |
+Red is kept for what matters most: an alarm, a finished job, and a bit that is not what
+your bit list says. On a three-colour e-paper black and white redraw in about a second
+without a flash, red takes 5.5 s (see below), so the everyday screens, tool changes
+included, are black and white and can follow the machine by the minute.
+
+| State | Look | Beside the bit |
 |---|---|---|
+
 | Idle | white | "Ready"; the last job, how long and when it ended |
-| Running | black, job clock (the whole job's cutting time) | time left, "next T3 in 15 min", "done about 15:10", the bit's size, spindle rpm; a feed or spindle override other than 100 % in red; a progress bar |
-| Tool change | red, "since 14:21" | the bit to load in white on red; "Remove T4", "insert Drill 1 mm" (or "insert T2" without a tool table), "press the button"; then "Measuring" |
-| Hold, Paused | red | "Job paused" in red, "resume on the Z1" |
-| Job done | black, the time it ended | "took 1h 47" (for 12 hours, or until the next job) |
-| Alarm | red | "!" on red, the reason |
+| Running | black band, job clock (the whole job's cutting time) | time left, "next T3 in 15 min" (or "last bit"), "done about 15:10", the bit's size, spindle rpm; a feed or spindle override other than 100 %; a progress bar split where the bit changes |
+| Tool change | black band, "Change 2 of 4" (or "Tool change"), "since 14:21" | the bit to load, white in a black box; what it is ("Drill 1 mm", or "Insert T2" without a tool table), "remove T4", what comes after ("then T5 in 10 min", "last bit") or "press the button"; after the button "measuring length" while the Z1 measures the bit on its sensor |
+| Hold, Paused | black band | "Job paused", "resume on the Z1" |
+| Job done | red band, the time it ended | how long it took as the big text ("1h47") on red, "cutting time", the bit in the spindle (for 12 hours, or until the next job) |
+| Alarm | red band | "!" on red, the reason |
 | Offline, asleep | white | "Z1 offline" or "Z1 asleep", and since when |
 
 Clock times come from the network (SNTP) and only change with the state, so they never
 cost a refresh of their own. `tests/run.sh` with `Z1_SVG=dir` writes a picture of every
-state at every size tested.
+state at every size tested, and `esphome run z1mba-screens.yaml` shows them all on the
+real display, one after another, each for 3 s (`z1_screen:` option `tour`); the log names
+each one. The samples are in `components/z1/z1_screen_samples.h`.
 
 z1mba is built and tested with one screen: the WeAct 2.9" black/white/red e-paper
 (296x128), preset `screens/weact-2.9in-3c.yaml`. The layout is worked out from the
@@ -120,32 +130,44 @@ The WeAct three-colour panel takes 19.5 s to refresh with ESPHome's own driver. 
 uses `z1_epaper` instead (`components/z1_epaper`): the same driver, but before each
 refresh it tells the panel's controller that it is hot, which makes it use its shortest
 drive waveform. That brings a refresh down to 5.5 s, red included, for a white that is
-slightly less white. `fast_refresh: false` on the display gives the normal refresh. No
-three-colour panel can redraw only part of the screen, so it still flashes; a
-black-and-white panel would refresh in under a second, without the red.
+slightly less white. `fast_refresh: false` on the display gives the normal refresh.
+
+When neither the picture on the panel nor the new one has red (a running job, idle,
+offline), `z1_epaper` refreshes quickly instead: it hands the controller the old picture
+in place of the red one and a short waveform of its own that drives only the pixels that
+change. That takes 1.15 s and does not flash. A picture with red (an alarm, a finished
+job, a bit-list warning) and the one after it get the full 5.5 s refresh. On the WeAct
+2.9" the quick refresh leaves next to no ghost, so there is no full refresh in between
+unless you ask for one (`full_every: 20`). `quick_refresh: false` turns it off, and
+`quick_frames` (default 25, about 20 ms each) is how long a changed pixel is driven.
 
 When the job file has a tool table (Makera Studio, MakeraCAM, EasyTrace and Fusion 360
 with Makera's post write one), the big bit gets a pictogram of its kind beside the number
 (flat, single flute, ball, bull nose, corn, V-bit, chamfer, drill, thread mill, probe) and its
 type and size in words.
 "next T3 in 15 min" comes from where the file's `M6` lines are and the time per line so far;
-a change less than one step away reads "soon", and the screen redraws for that.
+a change less than one step away reads "soon", and the screen redraws for that. The same
+lines give the job's bits in order: the tool change screen says which change it is
+("Change 2 of 4") and what comes after it ("then T5 in 10 min", or "last bit": you can
+walk away), and the progress bar is split where the bit changes, done parts solid, so the
+job's bits and how far it is read at a glance. These ideas come from BitCue's screens.
 
 The progress bar and the time left go by lines. When a job starts, z1mba asks the Z1
 which file it plays and counts the file's lines; the Z1 reports the line of the last move,
 so progress is that line out of the total, and the time left is the time per line so far
 times the lines to go (from 30 s into the job). The line only moves on moves, so through
-long dwells and tool changes the estimate runs high. The time left is shown in 5-minute
-steps, rounded up, and "Almost done" below one step. Until the file is counted, or for a
+long dwells and tool changes the estimate runs high. The time left is shown in whole
+minutes, rounded up, and "Almost done" below one. Until the file is counted, or for a
 file that can't be (over 8 MB, or a compressed copy), they fall back to how much of the
 file the Z1 has read, which follows the cutting on a long file only. The tool change screen comes up as soon as the Z1 names the next bit, a few
 seconds before it stops for it, and stays through the measuring.
 
 At boot the screen waits up to 20 s for the network and the Z1, so the first picture is
 the machine rather than "offline". After that it redraws only when what it shows changes. A new bit, mode or alarm is drawn
-once it has held for 1.5 s, and the job clock (in 5-minute steps) at most every 5 minutes,
-so a long job costs a refresh every few minutes rather than a constant flicker. The
-`z1_screen:` options `settle`, `calm_refresh` and `minute_step` change this.
+once it has held for 1.5 s, and the job clock and time left at most once a minute, each a
+quick refresh without a flash. The `z1_screen:` options `settle`, `calm_refresh` (default
+1min) and `minute_step` (default 1) change this; for a display that flashes on every
+refresh, `calm_refresh: 5min` and `minute_step: 5` keep it calm.
 
 ## Getting started
 
@@ -270,7 +292,7 @@ components/z1/           ESPHome external component
   z1_screen.h            what the screen says, the layout for any size, when to redraw  (plain C++)
   z1_component.*         ESPHome glue: loop(), entities
 components/z1_screen/    ESPHome glue: draws z1_screen.h on any ESPHome display
-components/z1_epaper/    epaper_spi's WeAct 2.9" driver with a fast refresh (5.5 s, not 19.5 s)
+components/z1_epaper/    epaper_spi's WeAct 2.9" driver: fast refresh (5.5 s, not 19.5 s), quick without red (1.15 s)
 packages/                board, core, wifi, home-assistant, web, screen
 screens/                 the e-paper preset (WeAct 2.9")
 tests/                   native C++ tests; fixtures/ are real sessions, anonymised and replayed
@@ -300,7 +322,8 @@ z1mba builds on what these projects worked out and published. Its code is writte
 scratch; the one thing taken over is the list of halt-reason codes from ha-makera-z1 (MIT).
 
 - [BitCue](https://github.com/journeyonlabs/bitcue) by JourneyOn Labs (GPL-3.0): the idea
-  of a tool-change screen in the bit's colour, bit life per bit, and its notes on the Z1's
+  of a tool-change screen in the bit's colour, a job bar split per bit, "change 3 of 4" and
+  what comes after it, bit life per bit, and its notes on the Z1's
   status reply, frames and job tracking.
 - [ha-makera-z1](https://github.com/Kannix2005/ha-makera-z1) by Kannix2005 (MIT): a Home
   Assistant integration for the Z1 that polls with short connections. It showed that polling

@@ -32,6 +32,8 @@ class Z1Screen : public Component {
   }
   // The time of day for "done about 15:10" and "since 14:21"; without it they are left out.
   void set_clock(time::RealTimeClock *clock) { this->clock_ = clock; }
+  // Show every sample screen in turn, each for hold_ms once drawn, instead of the machine.
+  void set_tour(uint32_t hold_ms) { this->tour_ms_ = hold_ms; }
   void set_refresh(uint32_t settle_ms, uint32_t calm_ms, int minute_step) {
     this->refresher_ = ::z1lib::Refresher(settle_ms, calm_ms);
     this->minute_step_ = minute_step;
@@ -39,6 +41,7 @@ class Z1Screen : public Component {
 
  protected:
   void draw_(display::Display &it);
+  void tour_(uint32_t now);
 
   z1::Z1Component *z1_{nullptr};
   display::Display *display_{nullptr};
@@ -52,6 +55,11 @@ class Z1Screen : public Component {
   int minute_step_{5};
   ::z1lib::View next_, current_;
   bool requested_{false};
+  uint32_t tour_ms_{0};
+  size_t tour_index_{0};
+  uint32_t tour_shown_at_{0};  // when the last tour screen was done drawing
+  bool tour_drawing_{false};
+  bool drawn_once_{false};
   uint32_t requested_at_{0}, last_check_{0};
 };
 

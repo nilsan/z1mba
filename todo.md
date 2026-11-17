@@ -18,6 +18,9 @@
 - [x] On the real 2.9" (step 3): pins, colours, refresh time (fast refresh, 19.5 s -> 5.5 s)
 - [ ] Fonts that read across the room, from the machine
 - [ ] Offer `fast_refresh` upstream to ESPHome's epaper_spi, then drop components/z1_epaper
+- [x] Quick refresh without red: the old picture in the red RAM and our own waveform, 1.15 s and no flash (tested on the 2.9")
+- [x] Colour by cost: red only for alarm, job done and a bit-list warning; tool change and hold black and white (black band, the bit to load white in a black box; no inverted screens or red on black: hard to read); job clock and time left by the minute
+- [ ] See on a real job: quick refreshes while running and at a tool change, full ones for done and alarms
 - [x] Bit type pictogram (flat, single flute, ball, bull nose, corn, V-bit, chamfer, drill, thread mill, probe, laser) next to the number
 - [ ] Screen preview on the host build (ESPHome `sdl` display) to see the real fonts without hardware
 - [x] Bit type and size per T-number from the job file's tool table (Makera ;@MKR|TOOL and Fusion comments), on the screen and as HA text sensors
@@ -34,6 +37,8 @@
 - [x] Job plan: "next T3 in 15 min" from the M6 lines, "soon" (and a redraw) under one step; Next tool change sensor
 - [x] See on the panel: the pictograms and bit names with gcode/z1mba-bits.nc
 - [ ] See on a real job: "next T3 in N min" and the time left by lines
+- [x] From BitCue: progress bar split per bit, "Change 2 of 4", "then T5 in 10 min" / "last bit", the bit to load first at a tool change
+- [ ] See on the panel: the split progress bar and "Change n of m" on a multi-bit job
 - [ ] Bit life in Home Assistant (cut time per bit)
 - [x] Bit list: fixed tool numbers per bit (from the parts inventory), checked against each job's tool table; warning on the screen and a Bit check entity
 - [ ] See on the panel: a job with a wrong T-number (bit list warning)

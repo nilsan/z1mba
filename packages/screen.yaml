@@ -12,11 +12,12 @@ font:
   - file: "gfonts://Roboto Condensed@700"
     id: z1_font_medium
     size: ${font_medium}
-  # The bit to load, as big as it gets: only the characters it can show.
+  # The bit to load, or how long a job took ("1h47"), as big as it gets: only
+  # the characters it can show.
   - file: "gfonts://Roboto Condensed@700"
     id: z1_font_big
     size: ${font_big}
-    glyphs: "!-0123456789?LPTabeors"
+    glyphs: "!-0123456789?LPTabehmors"
 
 # The time of day, from the network, for "done about 15:10" and "since 14:21".
 # The time zone is the one of the computer that builds the firmware; set

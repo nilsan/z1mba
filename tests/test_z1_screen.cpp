@@ -13,9 +13,11 @@
 #include <vector>
 
 #include "../components/z1/z1_screen.h"
+#include "../components/z1/z1_screen_samples.h"
 #include "check.h"
 
 using namespace z1lib;
+using namespace z1lib::samples;
 
 static JobPlan lines_plan(uint32_t lines, std::vector<ToolChangeAt> changes = {}, std::vector<ToolInfo> tools = {}) {
   JobPlan p;
@@ -112,148 +114,6 @@ static bool overlap(const Box &a, const Box &b) {
   return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 }
 
-static View view(Mode m, int tool, int wanted = -1, int minutes = -1, int halt = 0) {
-  View v;
-  v.mode = m;
-  v.state = m == Mode::TOOL_CHANGE ? State::TOOL
-            : m == Mode::JOB         ? State::RUN
-            : m == Mode::SLEEP       ? State::SLEEP
-                                     : State::IDLE;
-  v.tool = tool;
-  v.wanted = wanted;
-  v.job_minutes = minutes;
-  v.halt = halt;
-  return v;
-}
-
-template<class F> static View with(View v, F f) {
-  f(v);
-  return v;
-}
-
-static const std::vector<std::pair<std::string, View>> &states() {
-  static const std::vector<std::pair<std::string, View>> s = {
-      {"offline", View{}},
-      {"asleep", view(Mode::SLEEP, -1)},
-      {"idle", view(Mode::IDLE, 4)},
-      {"idle-after-job", with(view(Mode::IDLE, 4),
-                              [](View &v) {
-                                v.done_minutes = 107;
-                                v.since_clock = 14 * 60 + 32;
-                              })},
-      {"offline-since", with(View{}, [](View &v) { v.since_clock = 22 * 60 + 1; })},
-      {"job", with(view(Mode::JOB, 4, -1, 25), [](View &v) { v.rpm = 12000; })},
-      {"job-progress", with(view(Mode::JOB, 4, -1, 25),
-                            [](View &v) {
-                              v.progress = 40;
-                              v.left_minutes = 35;
-                              v.finish_clock = 15 * 60 + 10;
-                              v.rpm = 12000;
-                            })},
-      {"job-override", with(view(Mode::JOB, 4, -1, 95),
-                            [](View &v) {
-                              v.progress = 70;
-                              v.left_minutes = 40;
-                              v.finish_clock = 15 * 60 + 10;
-                              v.feed_pct = 150;
-                              v.spindle_pct = 90;
-                            })},
-      {"paused", with(view(Mode::PAUSED, 4, -1, 25), [](View &v) { v.state = State::HOLD; })},
-      {"tool-change", with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) { v.since_clock = 14 * 60 + 21; })},
-      {"tool-change-measuring", view(Mode::TOOL_CHANGE, -1, 12, 40)},
-      {"probe", view(Mode::TOOL_CHANGE, 4, 9999, 5)},
-      {"done", with(view(Mode::DONE, 4),
-                    [](View &v) {
-                      v.done_minutes = 107;
-                      v.since_clock = 14 * 60 + 32;
-                    })},
-      {"alarm", view(Mode::ALARM, 4, -1, 10, 14)},
-      // With the job file's tool table: a pictogram, the bit's size, the next change.
-      {"job-bit", with(view(Mode::JOB, 3, -1, 25),
-                       [](View &v) {
-                         v.bit = BitType::FLAT;
-                         v.bit_label = "Flat 2 mm";
-                         v.progress = 40;
-                         v.left_minutes = 35;
-                         v.finish_clock = 15 * 60 + 10;
-                         v.next_tool = 12;
-                         v.next_minutes = 15;
-                       })},
-      {"job-next-soon", with(view(Mode::JOB, 1, -1, 25),
-                             [](View &v) {
-                               v.bit = BitType::VBIT;
-                               v.bit_label = "V 30\u00b0 0.3 mm";
-                               v.progress = 60;
-                               v.left_minutes = 20;
-                               v.next_tool = 2;
-                               v.next_minutes = 0;
-                             })},
-      {"tool-change-bit", with(view(Mode::TOOL_CHANGE, 1, 2, 40),
-                               [](View &v) {
-                                 v.bit = BitType::DRILL;
-                                 v.bit_label = "Drill 1 mm";
-                                 v.since_clock = 14 * 60 + 21;
-                               })},
-      {"tool-change-t12", with(view(Mode::TOOL_CHANGE, 3, 12, 40),
-                               [](View &v) {
-                                 v.bit = BitType::BALL;
-                                 v.bit_label = "Ball 3.175 mm";
-                               })},
-      {"measuring-bit", with(view(Mode::TOOL_CHANGE, -1, 5, 40),
-                             [](View &v) {
-                               v.bit = BitType::CHAMFER;
-                               v.bit_label = "Chamfer 90\u00b0";
-                             })},
-      {"job-bull", with(view(Mode::JOB, 6, -1, 5), [](View &v) { v.bit = BitType::BULL; })},
-      {"job-corn", with(view(Mode::JOB, 7, -1, 5), [](View &v) { v.bit = BitType::CORN; })},
-      {"probe-bit", with(view(Mode::TOOL_CHANGE, 4, 0, 5), [](View &v) { v.bit = BitType::PROBE; })},
-      {"laser", with(view(Mode::JOB, 8888, -1, 5), [](View &v) { v.bit = BitType::LASER; })},
-      {"tool-change-single", with(view(Mode::TOOL_CHANGE, 3, 4, 20),
-                                  [](View &v) {
-                                    v.bit = BitType::SINGLE_FLUTE;
-                                    v.bit_label = "1-flute 3.175 mm";
-                                  })},
-      {"tool-change-thread", with(view(Mode::TOOL_CHANGE, 5, 6, 20),
-                                  [](View &v) {
-                                    v.bit = BitType::THREAD;
-                                    v.bit_label = "Thread 2.4 mm";
-                                  })},
-      {"tool-change-corn", with(view(Mode::TOOL_CHANGE, 1, 2, 20),
-                                [](View &v) {
-                                  v.bit = BitType::CORN;
-                                  v.bit_label = "Corn 2 mm";
-                                })},
-      // With a bit list: the job file names another bit than the list, or a number not in it.
-      {"tool-change-mismatch", with(view(Mode::TOOL_CHANGE, 22, 32, 20),
-                                    [](View &v) {
-                                      v.bit = BitType::CORN;
-                                      v.bit_label = "Corn 2 mm";
-                                      v.check = BitCheck::MISMATCH;
-                                      v.listed_label = "1-flute 3.175 mm";
-                                      v.since_clock = 14 * 60 + 21;
-                                    })},
-      {"tool-change-unlisted", with(view(Mode::TOOL_CHANGE, 22, 64, 20),
-                                    [](View &v) { v.check = BitCheck::UNLISTED; })},
-      {"measuring-mismatch", with(view(Mode::TOOL_CHANGE, -1, 32, 20),
-                                  [](View &v) {
-                                    v.bit = BitType::CORN;
-                                    v.bit_label = "Corn 2 mm";
-                                    v.check = BitCheck::MISMATCH;
-                                    v.listed_label = "1-flute 3.175 mm";
-                                  })},
-      {"job-mismatch", with(view(Mode::JOB, 32, -1, 25),
-                            [](View &v) {
-                              v.bit = BitType::CORN;
-                              v.bit_label = "Corn 2 mm";
-                              v.check = BitCheck::MISMATCH;
-                              v.listed_label = "1-flute 3.175 mm";
-                              v.progress = 40;
-                              v.left_minutes = 35;
-                              v.finish_clock = 15 * 60 + 10;
-                            })},
-  };
-  return s;
-}
 
 static void test_tool_label() {
   CHECK(tool_label(-1) == "-");
@@ -301,8 +161,12 @@ static void test_compose() {
 
   // Tool change: red band, the bit to load on red, what comes out.
   c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) { v.since_clock = 14 * 60 + 5; }));
-  CHECK(c.band == Band::ACT && c.title == "Tool change" && c.hero == "T4" && c.hero_alert);
-  CHECK(c.lines[0].text == "Remove T2" && c.lines[1].text == "insert T4" && c.corner == "since 14:05");
+  // Black and white: a black band, the bit white in a black box.
+  CHECK(c.band == Band::BUSY && c.title == "Tool change" && c.hero == "T4" && c.hero_alert &&
+        c.hero_box == Ink::INK);
+  // The bit to load first, then the one that comes out; the button last.
+  CHECK(c.lines[0].text == "Insert T4" && c.lines[0].size == Size::MEDIUM && c.lines[1].text == "remove T2" &&
+        c.lines[2].text == "press the button" && c.corner == "since 14:05");
   c = compose(view(Mode::TOOL_CHANGE, 2, 4, 40));
   CHECK(c.corner == "40 min");  // no clock
   c = compose(view(Mode::TOOL_CHANGE, -1, 4));
@@ -311,9 +175,9 @@ static void test_compose() {
     v.bit = BitType::DRILL;
     v.bit_label = "Drill 1 mm";
   }));
-  CHECK(c.lines[1].text == "insert Drill 1 mm" && c.hero_bit == BitType::DRILL);
+  CHECK(c.lines[0].text == "Drill 1 mm" && c.hero_bit == BitType::DRILL);
   c = compose(with(view(Mode::TOOL_CHANGE, -1, 4), [](View &v) { v.bit_label = "Drill 1 mm"; }));
-  CHECK(c.lines[0].text == "Measuring" && c.lines[1].text == "Drill 1 mm");
+  CHECK(c.lines[0].text == "Drill 1 mm" && c.lines[1].text == "measuring length");
   c = compose(with(view(Mode::JOB, 3, -1, 25), [](View &v) {
     v.left_minutes = 35;
     v.next_tool = 4;
@@ -334,7 +198,35 @@ static void test_compose() {
   c = compose(with(view(Mode::ALARM, 3, -1, 25), [](View &v) { v.bit = BitType::FLAT; }));
   CHECK(c.hero == "!" && c.hero_bit == BitType::UNKNOWN);
   c = compose(view(Mode::TOOL_CHANGE, 2, -1));  // wanted not known yet
-  CHECK(c.hero == "?" && c.lines[1].text == "insert the next bit");
+  CHECK(c.hero == "?" && c.lines[0].text == "Insert the next bit");
+  // From the job file: which change of how many, and what comes after it.
+  c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) {
+    v.bit_label = "Drill 1 mm";
+    v.steps = 4;
+    v.step = 1;
+    v.next_tool = 5;
+    v.next_minutes = 15;
+  }));
+  CHECK(c.title == "Change 2 of 4" && c.lines[0].text == "Drill 1 mm" && c.lines[1].text == "remove T2" &&
+        c.lines[2].text == "then T5 in 15 min");
+  c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) {
+    v.steps = 4;
+    v.step = 3;
+  }));
+  CHECK(c.title == "Change 4 of 4" && c.lines[2].text == "last bit");
+  c = compose(with(view(Mode::TOOL_CHANGE, -1, 4, 40), [](View &v) {
+    v.steps = 2;
+    v.step = 0;
+    v.next_tool = 5;
+    v.next_minutes = 0;
+  }));
+  CHECK(c.lines[0].text == "Measuring" && c.lines[2].text == "then T5 soon");
+  CHECK(compose(with(view(Mode::TOOL_CHANGE, 2, 4), [](View &v) { v.steps = 1, v.step = 0; })).title ==
+        "Tool change");  // one bit: nothing to count
+  // A job's last bit: no more changes.
+  c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) { v.steps = 3; }));
+  CHECK(c.lines[0].text == "last bit");
+  CHECK(compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) { v.steps = 1; })).lines[0].text.empty());
 
   // A job: black band, the clock in the corner, what is useful beside the bit.
   c = compose(view(Mode::JOB, -1, -1, 0));
@@ -359,7 +251,7 @@ static void test_compose() {
     v.feed_pct = 150;
     v.rpm = 12000;
   }));
-  CHECK(c.lines[0].text == "Feed override 150%" && c.lines[0].ink == Ink::ACCENT && c.lines[1].text == "12000 rpm");
+  CHECK(c.lines[0].text == "Feed override 150%" && c.lines[0].ink == Ink::INK && c.lines[1].text == "12000 rpm");
   c = compose(with(view(Mode::JOB, 4, -1, 25), [](View &v) {
     v.left_minutes = 40;
     v.finish_clock = 15 * 60;
@@ -370,17 +262,22 @@ static void test_compose() {
         c.lines[2].text == "Spindle override 90%");  // the warnings before the finish time
 
   c = compose(with(view(Mode::PAUSED, 4, -1, 25), [](View &v) { v.state = State::HOLD; }));
-  CHECK(c.band == Band::ACT && c.title == "Hold" && c.lines[0].ink == Ink::ACCENT);
+  CHECK(c.band == Band::BUSY && !c.hero_alert && c.title == "Hold" && c.lines[0].text == "Job paused" && c.lines[0].ink == Ink::INK);
 
   c = compose(with(view(Mode::DONE, 4), [](View &v) {
     v.done_minutes = 47;
     v.since_clock = 14 * 60 + 32;
   }));
-  CHECK(c.title == "Job done" && c.corner == "14:32" && c.lines[0].text == "took 47 min");
+  // Red, with how long it took as the big text.
+  CHECK(c.band == Band::ALERT && c.title == "Job done" && c.corner == "14:32" && c.hero == "47m" && c.hero_alert &&
+        c.hero_box == Ink::ACCENT && c.lines[0].text == "cutting time" && c.lines[1].text == "T4 in the spindle");
+  CHECK(compose(with(view(Mode::DONE, 4), [](View &v) { v.done_minutes = 107; })).hero == "1h47");
+  CHECK(compose(view(Mode::DONE, 4)).hero == "T4");  // without the length: the bit
   CHECK(compose(with(view(Mode::DONE, 4), [](View &v) { v.stopped = true; })).title == "Job stopped");
 
   c = compose(view(Mode::ALARM, 4, -1, -1, 1));
-  CHECK(c.band == Band::ACT && c.hero == "!" && c.hero_alert && c.lines[0].text == "Stopped by hand");
+  CHECK(c.band == Band::ALERT && c.hero == "!" && c.hero_alert && c.hero_box == Ink::ACCENT &&
+        c.lines[0].text == "Stopped by hand");
 }
 
 static Status status(const char *text) {
@@ -437,10 +334,34 @@ static void test_make_view() {
   b.on_status(3, status("<Tool|T:4,1.4,2|P:7,79,700>"));
   v = make_view(b, 4);
   CHECK(v.mode == Mode::TOOL_CHANGE && v.bit == BitType::DRILL && v.bit_label == "Drill 1 mm");
-  CHECK(v.next_tool == -1);  // this change is the news
+  // Change 1 of 2, and the one after it: line 11, 4 lines at 100 s.
+  CHECK(v.steps == 2 && v.step == 0 && v.next_tool == 4 && v.next_minutes == 10);
+  CHECK(v.mark_count == 2 && v.marks[0] == 642 && v.marks[1] == 785);
   b.on_status(5, status("<Run|T:2,1.4,2|P:7,79,710>"));
   v = make_view(b, 6);
   CHECK(v.bit == BitType::DRILL && v.next_tool == 4 && v.next_minutes == 10);  // 4 lines at ~101 s, rounded up
+
+  // A bit used twice (T1, T2, T1): which change this is goes by the line the job is on.
+  Tracker m;
+  m.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
+  m.set_job_plan(m.job_epoch(), lines_plan(1000, {{2, 1}, {400, 2}, {700, 1}}));
+  m.on_status(1, status("<Tool|T:4,1.4,1|P:1,0,0>"));
+  v = make_view(m, 2);
+  CHECK(v.steps == 3 && v.step == 0 && v.next_tool == 2 && v.next_minutes == -1);  // no rate yet
+  CHECK(v.mark_count == 2 && v.marks[0] == 400 && v.marks[1] == 700);  // line 2 is the start: no mark
+  m.on_status(3, status("<Tool|T:2,1.4,1|P:695,0,1390>"));
+  v = make_view(m, 4);
+  CHECK(v.step == 2 && v.next_tool == -1 && compose(v).title == "Change 3 of 3");
+  CHECK(compose(v).lines[2].text == "last bit");
+  // More changes than the bar can mark: a plain bar.
+  std::vector<ToolChangeAt> many;
+  for (int i = 0; i < MAX_MARKS + 2; i++) many.push_back({static_cast<uint32_t>(50 + i * 60), i % 2 + 1});
+  Tracker x;
+  x.on_status(0, status("<Run|T:4,1.4,-1|P:0,75,1>"));
+  x.set_job_plan(x.job_epoch(), lines_plan(1000, many));
+  x.on_status(1, status("<Run|T:1,1.4,-1|P:100,10,100>"));
+  v = make_view(x, 2);
+  CHECK(v.steps == MAX_MARKS + 2 && v.mark_count == 0);
 
   t.on_status(50, status("<Tool|T:4,1.423,2|P:0,60,800>"));
   v = make_view(t, 60);
@@ -491,11 +412,11 @@ static void test_make_view() {
     CHECK(v.check == BitCheck::OK);
     k.on_status(2, status("<Tool|T:4,1.4,2|P:7,79,700>"));
     v = make_view(k, 3);
-    CHECK(v.check == BitCheck::OK && compose(v).lines[2].text == "press the button");
+    CHECK(v.check == BitCheck::OK && compose(v).lines[2].text == "then T7 in 10 min");
     k.on_status(4, status("<Tool|T:2,1.4,7|P:10,79,900>"));
     v = make_view(k, 5);
-    CHECK(v.check == BitCheck::UNLISTED && compose(v).lines[2].text == "not in the bit list");
-    CHECK(compose(v).lines[2].ink == Ink::ACCENT);
+    CHECK(v.check == BitCheck::UNLISTED && compose(v).lines[1].text == "not in the bit list");
+    CHECK(compose(v).lines[1].ink == Ink::ACCENT && compose(v).lines[2].text == "remove T2");
     k.bit_list().set_free_below(10);
     CHECK(make_view(k, 5).check == BitCheck::NONE);
     // The file says T2 is a 1 mm drill; a list saying 2 mm differs.
@@ -505,7 +426,7 @@ static void test_make_view() {
     v = make_view(k, 7);
     CHECK(v.check == BitCheck::MISMATCH && v.listed_label == "Drill 2 mm");
     const Content c = compose(v);
-    CHECK(c.lines[1].text == "insert Drill 1 mm" && c.lines[2].text == "list: Drill 2");
+    CHECK(c.lines[0].text == "Drill 1 mm" && c.lines[1].text == "list: Drill 2" && c.lines[2].text == "remove T4");
   }
 
   t.on_status(90, status("<Alarm|T:2,1.1,2|P:0,60,800|H:1>"));
@@ -661,6 +582,14 @@ static void test_layout(const Preset &p, const char *svg_dir) {
         }
     }
     CHECK(ok);
+    // Red only where it is worth a full refresh: an alarm, a finished job, a
+    // bit that is not what the bit list says.
+    bool red = false;
+    for (const auto &o : c.ops) red = red || o.ink == Ink::ACCENT;
+    const bool critical = v.mode == Mode::ALARM || v.mode == Mode::DONE || v.check == BitCheck::MISMATCH ||
+                          v.check == BitCheck::UNLISTED;
+    if (red != critical) std::printf("  %s %s: red %s\n", p.name.c_str(), name.c_str(), red ? "where it should not be" : "missing");
+    CHECK(red == critical);
     if (!k.hero.empty()) {
       const auto *hero = c.find(k.hero);
       CHECK(hero != nullptr);

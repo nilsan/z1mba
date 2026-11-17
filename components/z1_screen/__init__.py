@@ -22,6 +22,7 @@ CONF_SETTLE = "settle"
 CONF_CALM_REFRESH = "calm_refresh"
 CONF_MINUTE_STEP = "minute_step"
 CONF_TIME_ID = "time_id"
+CONF_TOUR = "tour"
 
 z1_ns = cg.esphome_ns.namespace("z1")
 Z1Component = z1_ns.class_("Z1Component", cg.Component)
@@ -41,10 +42,15 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_TIME_ID): cv.use_id(time.RealTimeClock),
         # A change that matters (mode, bit, alarm) is drawn once it has held this long.
         cv.Optional(CONF_SETTLE, default="1500ms"): cv.positive_time_period_milliseconds,
-        # Anything else (the job clock) at most this often.
-        cv.Optional(CONF_CALM_REFRESH, default="5min"): cv.positive_time_period_milliseconds,
-        # The job clock moves in steps of this many minutes.
-        cv.Optional(CONF_MINUTE_STEP, default=5): cv.int_range(min=1, max=60),
+        # Anything else (the job clock, time left) at most this often. A screen
+        # without red redraws in about a second without a flash (z1_epaper), so
+        # by the minute; for a slow or flashing display, 5min and minute_step 5.
+        cv.Optional(CONF_CALM_REFRESH, default="1min"): cv.positive_time_period_milliseconds,
+        # The job clock and the time left move in steps of this many minutes.
+        cv.Optional(CONF_MINUTE_STEP, default=1): cv.int_range(min=1, max=60),
+        # A tour of every screen (components/z1/z1_screen_samples.h) in place of
+        # the machine: each is shown this long once drawn. See z1mba-screens.yaml.
+        cv.Optional(CONF_TOUR): cv.positive_time_period_milliseconds,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -67,6 +73,8 @@ async def to_code(config):
             config[CONF_MINUTE_STEP],
         )
     )
+    if CONF_TOUR in config:
+        cg.add(var.set_tour(config[CONF_TOUR].total_milliseconds))
     if CONF_TIME_ID in config:
         cg.add(var.set_clock(await cg.get_variable(config[CONF_TIME_ID])))
     # Last, so the writer is in place before the display draws for the first time.

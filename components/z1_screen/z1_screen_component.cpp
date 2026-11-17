@@ -2,6 +2,7 @@
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/components/z1/z1_screen_samples.h"
 
 namespace esphome {
 namespace z1_screen {
@@ -63,6 +64,10 @@ void Z1Screen::loop() {
   const uint32_t now = millis();
   if (now - this->last_check_ < 250) return;
   this->last_check_ = now;
+  if (this->tour_ms_ > 0) {
+    this->tour_(now);
+    return;
+  }
   if (this->requested_ && now - this->requested_at_ < REQUEST_TIMEOUT_MS) return;
 
   // Every check, not only when drawing: the journal notices a job ending.
@@ -76,10 +81,34 @@ void Z1Screen::loop() {
   this->display_->update();
 }
 
+void Z1Screen::tour_(uint32_t now) {
+  const bool busy = this->busy_ && this->busy_();
+  if (this->tour_drawing_) {
+    if (busy && now - this->requested_at_ < REQUEST_TIMEOUT_MS) return;
+    this->tour_drawing_ = false;  // drawn: hold it from now
+    this->tour_shown_at_ = now;
+    return;
+  }
+  if (busy || (this->drawn_once_ && now - this->tour_shown_at_ < this->tour_ms_)) return;
+  const auto &all = ::z1lib::samples::states();
+  if (this->drawn_once_) this->tour_index_ = (this->tour_index_ + 1) % all.size();
+  ESP_LOGI(TAG, "Tour %u/%u: %s", (unsigned) (this->tour_index_ + 1), (unsigned) all.size(),
+           all[this->tour_index_].first.c_str());
+  this->tour_drawing_ = true;
+  this->drawn_once_ = true;
+  this->requested_at_ = now;
+  this->display_->update();
+}
+
 void Z1Screen::draw_(display::Display &it) {
   // Draws what loop() asked for, or the current view when the display redraws
   // by itself (at boot).
   const uint32_t now = millis();
+  if (this->tour_ms_ > 0) {
+    Canvas c{it, this->fonts_};
+    ::z1lib::draw(c, ::z1lib::compose(::z1lib::samples::states()[this->tour_index_].second));
+    return;
+  }
   const ::z1lib::View v = this->requested_ ? this->next_ : this->current_;
   Canvas c{it, this->fonts_};
   ::z1lib::draw(c, ::z1lib::compose(v));

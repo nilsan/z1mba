@@ -11,14 +11,21 @@
 //   Refresher decides when a changed View is worth an e-paper refresh
 //
 // The design, for a screen read from across the room:
-//  - the band at the top says what the machine is doing by its colour alone:
-//    white when idle, black when busy, red when it needs you;
-//  - the big text is the bit (in red, to load, at a tool change);
+//  - the screen says what the machine is doing by its look alone: a white band
+//    when idle, a black band when it runs or waits for you, red when it is
+//    critical (an alarm) or done;
+//  - the big text is the bit (white in a black box, to load, at a tool change),
+//    or how long the job took;
+//  - black text on white for everything else: small white text on black, and
+//    red on black, are hard to read on e-paper;
 //  - the lines beside it say what is useful in that state: time left and when
-//    it will be done, which bit comes out, how long a job took;
-//  - red text is for what is out of the ordinary (an override, an alarm).
-// Clock times change only with the state, never by the minute.
+//    it will be done, which bit comes out, what comes after;
+//  - red only for what matters most: an alarm, a finished job, a bit that is
+//    not what your bit list says. A three-colour e-paper redraws black and
+//    white in about a second without a flash (components/z1_epaper), but red
+//    takes a full 5.5 s refresh, so red is kept for when it is worth it.
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -26,6 +33,10 @@
 #include "z1_tracker.h"
 
 namespace z1lib {
+
+// Bit changes marked along the progress bar; a job with more gets a plain bar.
+static constexpr int MAX_MARKS = 12;
+using Marks = std::array<uint16_t, MAX_MARKS>;
 
 enum class Mode : uint8_t { OFFLINE, SLEEP, IDLE, DONE, JOB, PAUSED, TOOL_CHANGE, ALARM };
 
@@ -52,8 +63,15 @@ struct View {
   // The big bit against your bit list (z1_bits.h), and the list's bit when they differ.
   BitCheck check = BitCheck::NONE;
   std::string listed_label;
-  int next_tool = -1;     // the job's next tool change; -1 none or not known
+  int next_tool = -1;     // the job's next tool change (at a tool change: the one after it); -1 none or not known
   int next_minutes = -1;  // until then, rounded up to the step; 0 less than a step; -1 unknown
+  // The job's bits in order, from its M6 lines (JobPlan::steps): how many, and
+  // which one the tool change is for (0-based; -1 not known).
+  int steps = 0;
+  int step = -1;
+  // Where the bit changes along the job, in per mille of its lines; for the progress bar.
+  Marks marks{};
+  int mark_count = 0;
 
   bool operator==(const View &o) const {
     return mode == o.mode && state == o.state && tool == o.tool && wanted == o.wanted && bit == o.bit &&
@@ -61,7 +79,8 @@ struct View {
            job_minutes == o.job_minutes && left_minutes == o.left_minutes && progress == o.progress &&
            halt == o.halt && rpm == o.rpm && feed_pct == o.feed_pct && spindle_pct == o.spindle_pct &&
            finish_clock == o.finish_clock && since_clock == o.since_clock && done_minutes == o.done_minutes &&
-           stopped == o.stopped;
+           stopped == o.stopped && steps == o.steps && step == o.step && marks == o.marks &&
+           mark_count == o.mark_count;
   }
   bool operator!=(const View &o) const { return !(*this == o); }
 };
@@ -72,20 +91,21 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
   View v;
   if (!t.online(now)) return v;
   const int step = std::max(1, minute_step);
+  // Minutes rounded up to the step; 0 for less than one step, which reads
+  // "soon" or "Almost done": rounded up it would always say a whole step.
+  const auto in_steps = [step](int seconds) {
+    return seconds < 0 ? -1 : seconds < step * 60 ? 0 : ((seconds + 59) / 60 + step - 1) / step * step;
+  };
   v.state = t.state(now);
   v.tool = t.tool(now);
   v.halt = t.halt(now);
   if (t.job_active(now)) {
     v.job_minutes = static_cast<int>(t.job_seconds(now) / 60) / step * step;
     v.progress = t.job_progress(now);
-    const int left = t.job_eta_seconds(now);
-    // Less than one step left reads "Almost done": rounded up it would always
-    // say a whole step, however close the end is.
-    if (left >= 0) v.left_minutes = left < step * 60 ? 0 : ((left + 59) / 60 + step - 1) / step * step;
+    v.left_minutes = in_steps(t.job_eta_seconds(now));
     const auto next = t.next_change(now);
     v.next_tool = next.tool;
-    if (next.tool >= 0 && next.seconds >= 0)
-      v.next_minutes = next.seconds < step * 60 ? 0 : ((next.seconds + 59) / 60 + step - 1) / step * step;
+    if (next.tool >= 0) v.next_minutes = in_steps(next.seconds);
     const int rpm = t.spindle_rpm(now);
     v.rpm = rpm < 0 ? -1 : (rpm + 50) / 100 * 100;
     v.feed_pct = t.feed_override(now);
@@ -112,6 +132,42 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
   }
   // The next change only while cutting or paused; at a tool change, that one is the news.
   if (v.mode != Mode::JOB && v.mode != Mode::PAUSED) v.next_tool = v.next_minutes = -1;
+  // The job's bits in order, from the M6 lines of its file.
+  const JobPlan &plan = t.job_plan();
+  if (t.job_active(now) && plan.lines > 0 && !plan.changes.empty()) {
+    const auto steps = plan.steps();
+    v.steps = static_cast<int>(steps.size());
+    int marks = 0;
+    for (const auto &s : steps) {
+      const uint32_t pm = static_cast<uint32_t>(static_cast<uint64_t>(s.line) * 1000 / plan.lines);
+      if (pm < 10 || pm > 990) continue;  // at the very start or end: no change to see
+      if (marks == MAX_MARKS) {
+        marks = 0;  // too many to draw; a plain bar rather than a misleading one
+        break;
+      }
+      v.marks[marks++] = static_cast<uint16_t>(pm);
+    }
+    v.mark_count = marks;
+    if (v.mode == Mode::TOOL_CHANGE && v.wanted >= 0) {
+      // Which change this is: the wanted bit's M6 nearest the line the job is
+      // on (the Z1 reports the line of the last move, a few lines before the M6).
+      const uint32_t line = t.job_line(now);
+      uint32_t best = UINT32_MAX;
+      for (int i = 0; i < v.steps; i++) {
+        if (steps[i].tool != v.wanted) continue;
+        const uint32_t d = steps[i].line > line ? steps[i].line - line : line - steps[i].line;
+        if (d < best) {
+          best = d;
+          v.step = i;
+        }
+      }
+      // And the change after it: whether to stay by the machine.
+      if (v.step >= 0 && v.step + 1 < v.steps) {
+        v.next_tool = steps[v.step + 1].tool;
+        v.next_minutes = in_steps(t.seconds_to_line(now, steps[v.step + 1].line));
+      }
+    }
+  }
   // The big bit's type and size, when the job file or the bit list names it.
   const int big = v.mode == Mode::TOOL_CHANGE ? v.wanted : v.tool;
   const ListedBit *listed = big > 0 ? t.bit_list().find(big) : nullptr;
@@ -216,8 +272,8 @@ inline std::string minutes_text(int minutes) {
 enum class Ink : uint8_t { PAPER, INK, ACCENT };  // white, black, red (black on two-colour screens)
 enum class Size : uint8_t { SMALL, MEDIUM, BIG };
 enum class Align : uint8_t { LEFT, CENTER, RIGHT };
-// The band's look: idle, busy, or "come here".
-enum class Band : uint8_t { CALM, BUSY, ACT };
+// The band's look: idle, busy, or critical (red).
+enum class Band : uint8_t { CALM, BUSY, ALERT };
 
 struct Line {
   std::string text;
@@ -230,10 +286,13 @@ struct Content {
   std::string title;   // in the band, left
   std::string corner;  // in the band, right
   std::string hero;    // the one thing to read from across the room
-  bool hero_alert = false;  // hero in paper on an accent block: act now
+  bool hero_alert = false;  // hero in paper on a block of hero_box: act now, or look
+  Ink hero_box = Ink::INK;
   BitType hero_bit = BitType::UNKNOWN;  // a pictogram of the bit beside the hero
   Line lines[3];  // beside the hero; centred in the whole screen when there is no hero
   int progress = -1;  // a bar along the bottom, 0-100; -1 none
+  Marks marks{};      // the bar split where the bit changes, in per mille
+  int mark_count = 0;
 };
 
 // A red line when the bit is not what your bit list says; empty text when it is.
@@ -247,6 +306,22 @@ inline Line bit_check_line(const View &v) {
   }
   if (v.check == BitCheck::UNLISTED) return {"not in the bit list", Size::SMALL, Ink::ACCENT};
   return {};
+}
+
+// A job's length as the big text: "47m", "1h47" (the big font has few letters).
+inline std::string duration_text(int minutes) {
+  if (minutes < 60) return std::to_string(minutes) + "m";
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%dh%02d", minutes / 60, minutes % 60);
+  return buf;
+}
+
+// "next T3 in 15 min", "then T3 soon"; "next T3" before the rate is known.
+inline std::string next_text(const View &v, const char *word) {
+  const std::string when = v.next_minutes > 0   ? " in " + minutes_text(v.next_minutes)
+                           : v.next_minutes == 0 ? " soon"
+                                                 : "";
+  return word + tool_label(v.next_tool) + when;
 }
 
 inline Content compose(const View &v) {
@@ -272,16 +347,28 @@ inline Content compose(const View &v) {
       }
       break;
     case Mode::DONE:
-      c.band = Band::BUSY;
+      // Red: the job is over, come and take it out. How long it took is the big text.
+      c.band = Band::ALERT;
       c.title = v.stopped ? "Job stopped" : "Job done";
       if (v.since_clock >= 0) c.corner = clock_text(v.since_clock);
-      if (v.done_minutes >= 0) c.lines[0] = {"took " + minutes_text(v.done_minutes), Size::MEDIUM};
+      if (v.done_minutes >= 0) {
+        c.hero = duration_text(v.done_minutes);
+        c.hero_alert = true;
+        c.hero_box = Ink::ACCENT;
+        c.hero_bit = BitType::UNKNOWN;
+        c.lines[0] = {"cutting time", Size::MEDIUM};
+        if (v.tool >= 0) c.lines[1] = {tool_label(v.tool) + " in the spindle"};
+      } else {
+        c.lines[0] = {"Ready to unload", Size::MEDIUM};
+      }
       break;
     case Mode::JOB: {
       c.band = Band::BUSY;
       c.title = state_name(v.state);
       c.corner = elapsed;
       c.progress = v.progress;
+      c.marks = v.marks;
+      c.mark_count = v.mark_count;
       // Up to three lines, most useful first: time left, an override (red: out
       // of the ordinary, so before the rest), when it will be done, the spindle.
       int n = 0;
@@ -290,56 +377,76 @@ inline Content compose(const View &v) {
       };
       if (v.left_minutes > 0) add({minutes_text(v.left_minutes) + " left", Size::MEDIUM});
       if (v.left_minutes == 0) add({"Almost done", Size::MEDIUM});
-      if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%", Size::SMALL, Ink::ACCENT});
-      if (v.spindle_pct != 100)
-        add({"Spindle override " + std::to_string(v.spindle_pct) + "%", Size::SMALL, Ink::ACCENT});
+      // Overrides first after the time: out of the ordinary, but not red.
+      if (v.feed_pct != 100) add({"Feed override " + std::to_string(v.feed_pct) + "%"});
+      if (v.spindle_pct != 100) add({"Spindle override " + std::to_string(v.spindle_pct) + "%"});
       if (v.check == BitCheck::MISMATCH || v.check == BitCheck::UNLISTED) add(bit_check_line(v));
-      if (v.next_tool >= 0) {
-        const std::string when = v.next_minutes > 0   ? " in " + minutes_text(v.next_minutes)
-                                 : v.next_minutes == 0 ? " soon"
-                                                       : "";
-        add({"next " + tool_label(v.next_tool) + when});
-      }
+      if (v.next_tool >= 0) add({next_text(v, "next ")});
+      else if (v.steps >= 2) add({"last bit"});  // no more changes: free to go
       if (v.finish_clock >= 0) add({"done about " + clock_text(v.finish_clock)});
       if (!v.bit_label.empty()) add({v.bit_label});
       if (v.rpm > 0) add({std::to_string(v.rpm) + " rpm", n == 0 ? Size::MEDIUM : Size::SMALL});
       break;
     }
     case Mode::PAUSED:
-      c.band = Band::ACT;
+      c.band = Band::BUSY;
       c.title = state_name(v.state);
       c.corner = elapsed;
-      c.lines[0] = {"Job paused", Size::MEDIUM, Ink::ACCENT};
+      c.lines[0] = {"Job paused", Size::MEDIUM};
       c.lines[1] = {"resume on the Z1"};
       break;
-    case Mode::TOOL_CHANGE:
-      c.band = Band::ACT;
-      c.title = "Tool change";
+    case Mode::TOOL_CHANGE: {
+      // Black and white: a tool change is the everyday reason to go to the
+      // machine, and it redraws in a second. The bit to load white in a black box.
+      c.band = Band::BUSY;
+      // "Change 3 of 4" when the job file tells; the band's red says the rest.
+      c.title = v.steps >= 2 && v.step >= 0
+                    ? "Change " + std::to_string(v.step + 1) + " of " + std::to_string(v.steps)
+                    : "Tool change";
       c.corner = v.since_clock >= 0 ? "since " + clock_text(v.since_clock) : elapsed;
       c.hero = v.wanted >= 0 ? tool_label(v.wanted) : "?";
       c.hero_alert = true;
+      // Up to three lines, most useful first: the bit to load (its type and
+      // size say more than the number, which is big already), a bit that is not
+      // what the list says, the bit that comes out, and what comes after this.
+      int n = 0;
+      const auto add = [&](Line l) {
+        if (n < 3 && !l.text.empty()) c.lines[n++] = l;
+      };
+      Line after;
+      if (v.next_tool >= 0) after = {next_text(v, "then ")};
+      else if (v.steps >= 2 && v.step >= 0) after = {"last bit"};
       if (v.tool < 0 && v.wanted >= 0) {
-        c.lines[0] = {"Measuring", Size::MEDIUM};
-        c.lines[1] = v.bit_label.empty() ? Line{"the new bit"} : Line{v.bit_label, Size::MEDIUM};
-        c.lines[2] = bit_check_line(v);
+        // After the button the Z1 measures the new bit's length on its sensor.
+        // A wrong bit before the rest: on a small screen the last line is cut.
+        if (v.bit_label.empty()) {
+          add({"Measuring", Size::MEDIUM});
+          add(bit_check_line(v));
+          add({"the new bit"});
+        } else {
+          add({v.bit_label, Size::MEDIUM});
+          add(bit_check_line(v));
+          add({"measuring length"});
+        }
+        add(after);
       } else {
-        if (v.tool >= 0 && v.tool != v.wanted) c.lines[0] = {"Remove " + tool_label(v.tool), Size::MEDIUM};
-        // The bit's type and size say more than its number, which is big already:
-        // as big as the line beside it allows.
-        if (v.wanted < 0) c.lines[1] = {"insert the next bit"};
-        else if (v.bit_label.empty()) c.lines[1] = {"insert " + tool_label(v.wanted)};
-        else c.lines[1] = {"insert " + v.bit_label, Size::MEDIUM};
-        // A bit that is not what the list says matters more than the button.
-        const Line warn = bit_check_line(v);
-        c.lines[2] = warn.text.empty() ? Line{"press the button"} : warn;
+        // The bit's name alone when there is one: the red block beside it already says "load this".
+        if (v.wanted < 0) add({"Insert the next bit", Size::MEDIUM});
+        else add({v.bit_label.empty() ? "Insert " + tool_label(v.wanted) : v.bit_label, Size::MEDIUM});
+        add(bit_check_line(v));
+        if (v.tool >= 0 && v.tool != v.wanted) add({"remove " + tool_label(v.tool)});
+        add(after);
+        add({"press the button"});
       }
       break;
+    }
     case Mode::ALARM:
-      c.band = Band::ACT;
+      c.band = Band::ALERT;
       c.title = "Alarm";
       c.corner = elapsed;
       c.hero = "!";
       c.hero_alert = true;
+      c.hero_box = Ink::ACCENT;
       c.hero_bit = BitType::UNKNOWN;
       c.lines[0] = {v.halt > 0 ? halt_reason(v.halt) : "Alarm", Size::MEDIUM};
       c.lines[1] = {"check the Z1"};
@@ -501,7 +608,7 @@ template<class C> void draw(C &c, const Content &k) {
   c.fill(Ink::PAPER);
 
   // The band: title left, corner right. White with a rule under it when calm,
-  // black when busy, red when the machine needs you.
+  // black when busy, red when critical.
   const int band_h = c.text_height(Size::MEDIUM) + 2 * pad;
   const Ink band_text = k.band == Band::CALM ? Ink::INK : Ink::PAPER;
   if (k.band == Band::CALM)
@@ -517,14 +624,23 @@ template<class C> void draw(C &c, const Content &k) {
     detail::text_in(c, {W - 2 * pad - corner_w, 0, corner_w, band_h}, Size::MEDIUM, band_text, Align::RIGHT,
                     k.corner);
 
-  // Progress: a bar along the bottom, under everything else.
-  const int bar_h = k.progress >= 0 ? std::max(4, 2 * pad) : 0;
+  // Progress: a bar along the bottom, under everything else, split where the
+  // bit changes: the job's bits at a glance, done ones solid.
+  const int bar_h = k.progress >= 0 ? std::max(6, 2 * pad + 2) : 0;
   if (bar_h > 0) {
     const Box bar{pad, H - pad - bar_h, W - 2 * pad, bar_h};
-    c.box(bar, Ink::INK);
-    c.box({bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2}, Ink::PAPER);
-    const int done = (bar.w - 2) * std::clamp(k.progress, 0, 100) / 100;
-    if (done > 0) c.box({bar.x + 1, bar.y + 1, done, bar.h - 2}, Ink::INK);
+    const int done = bar.w * std::clamp(k.progress, 0, 100) / 100;
+    const int n = std::clamp(k.mark_count, 0, MAX_MARKS);
+    for (int i = 0, x0 = 0; i <= n; i++) {
+      const int x1 = i < n ? bar.w * std::clamp<int>(k.marks[i], 0, 1000) / 1000 : bar.w;
+      // A gap of paper between bits; a bit too short to draw is left out.
+      const int a = x0 + (i > 0 ? 1 : 0), b = x1 - (i < n ? 1 : 0);
+      x0 = x1;
+      if (b - a < 3) continue;
+      c.box({bar.x + a, bar.y, b - a, bar.h}, Ink::INK);
+      const int fill_to = std::clamp(done, a + 1, b - 1);
+      if (fill_to < b - 1) c.box({bar.x + fill_to, bar.y + 1, b - 1 - fill_to, bar.h - 2}, Ink::PAPER);
+    }
   }
   const int bottom = bar_h > 0 ? bar_h + pad : 0;
   const Box main{0, band_h, W, H - band_h - bottom};
@@ -548,7 +664,7 @@ template<class C> void draw(C &c, const Content &k) {
     hero = {pad, main.y + pad, W - 2 * pad, hh};
     rest = {pad, hero.y + hh + pad, W - 2 * pad, main.y + main.h - (hero.y + hh + 2 * pad)};
   }
-  if (k.hero_alert) c.box(hero, Ink::ACCENT);
+  if (k.hero_alert) c.box(hero, k.hero_box);
   const Ink hero_ink = k.hero_alert ? Ink::PAPER : Ink::INK;
   Box hero_text{hero.x + pad, hero.y + pad, hero.w - 2 * pad, hero.h - 2 * pad};
   // The pictogram only when the number keeps its big size beside it.
@@ -557,7 +673,7 @@ template<class C> void draw(C &c, const Content &k) {
     const int block = icon_room + c.text_width(Size::BIG, k.hero);  // icon and number, centred together
     const int x0 = hero_text.x + (hero_text.w - block) / 2;
     detail::draw_bit(c, {x0, hero_text.y + (hero_text.h - icon_h) / 2, icon_w, icon_h}, k.hero_bit, hero_ink,
-                     k.hero_alert ? Ink::ACCENT : Ink::PAPER);
+                     k.hero_alert ? k.hero_box : Ink::PAPER);
     hero_text = {x0 + icon_room, hero_text.y, hero_text.w - (x0 - hero_text.x) - icon_room, hero_text.h};
     detail::text_in(c, hero_text, Size::BIG, hero_ink, Align::LEFT, k.hero);
   } else {
