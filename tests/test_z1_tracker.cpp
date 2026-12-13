@@ -66,6 +66,12 @@ static void test_name_filter_and_fixed_ip() {
   f.set_target("192.168.1.99", 2222);
   CHECK(!f.on_announcement(0, ann("Idle")));  // another machine
   CHECK(f.ip() == "192.168.1.99");
+  // With the machine's name, a fixed address follows the machine to a new lease.
+  Tracker n;
+  n.set_target("192.168.1.99", 2222);
+  n.set_name_filter("Makera_Z1_000000");
+  CHECK(n.on_announcement(0, ann("Tool")));
+  CHECK(n.ip() == "192.168.1.50");
 }
 
 static void test_offline_backoff() {

@@ -42,11 +42,14 @@ class Tracker {
   void set_name_filter(const std::string &name) { name_filter_ = name; }
 
   // Returns false when the announcement was ignored (another machine).
+  // With a machine name the name wins: a fixed address is only where to start,
+  // and the tracker follows the machine to a new DHCP lease.
   bool on_announcement(uint32_t now, const Announcement &a) {
     if (!name_filter_.empty() && a.name != name_filter_) return false;
-    if (fixed_ && a.ip != ip_) return false;
+    const bool by_name = !name_filter_.empty();
+    if (fixed_ && !by_name && a.ip != ip_) return false;
     name_ = a.name;
-    if (!fixed_) {
+    if (!fixed_ || (by_name && (a.ip != ip_ || a.port != port_))) {
       ip_ = a.ip;
       port_ = a.port;
     }

@@ -40,6 +40,9 @@ bool HOT EPaperWeAct3CFast::transfer_data() {
   this->quick_ = this->fast_refresh_ && this->quick_refresh_ && !this->force_full_ && !red && !this->shown_red_ &&
                  this->shown_.size() == half && (this->quick_max_ == 0 || this->quick_count_ < this->quick_max_);
 
+  // The buffer holds 1 = black and 1 = red (EPaperBWR); the panel wants 1 =
+  // white in 0x24, and 0 = red in 0x26 when invert_red is set.
+  const uint8_t red_mask = this->invert_red_ ? 0xFF : 0x00;
   uint8_t chunk[MAX_TRANSFER_SIZE];
   auto send = [&](uint8_t command, auto byte_at) {
     this->command(command);
@@ -55,15 +58,15 @@ bool HOT EPaperWeAct3CFast::transfer_data() {
   if (this->quick_) {
     send(0x26, [this](size_t i) { return this->shown_[i]; });
   } else {
-    send(0x26, [this, half](size_t i) { return this->transform_red_byte(this->buffer_[half + i]); });
+    send(0x26, [this, half, red_mask](size_t i) { return static_cast<uint8_t>(this->buffer_[half + i] ^ red_mask); });
   }
   this->cmd_data(0x4E, {0x00});
   this->cmd_data(0x4F, {0x00, 0x00});
-  send(0x24, [this](size_t i) { return this->buffer_[i]; });
+  send(0x24, [this](size_t i) { return static_cast<uint8_t>(this->buffer_[i] ^ 0xFF); });
 
   // What the panel will show.
   this->shown_.resize(half);
-  for (size_t i = 0; i < half; i++) this->shown_[i] = this->buffer_[i];
+  for (size_t i = 0; i < half; i++) this->shown_[i] = this->buffer_[i] ^ 0xFF;
   this->shown_red_ = red;
   return true;
 }

@@ -161,12 +161,13 @@ static void test_compose() {
 
   // Tool change: red band, the bit to load on red, what comes out.
   c = compose(with(view(Mode::TOOL_CHANGE, 2, 4, 40), [](View &v) { v.since_clock = 14 * 60 + 5; }));
-  // Black and white: a black band, the bit white in a black box.
-  CHECK(c.band == Band::BUSY && c.title == "Tool change" && c.hero == "T4" && c.hero_alert &&
+  // A red band, the bit white in a black box.
+  CHECK(c.band == Band::ALERT && c.title == "Tool change" && c.hero == "T4" && c.hero_alert &&
         c.hero_box == Ink::INK);
-  // The bit to load first, then the one that comes out; the button last.
+  // The bit to load first, then the one that comes out; the button last. All medium.
   CHECK(c.lines[0].text == "Insert T4" && c.lines[0].size == Size::MEDIUM && c.lines[1].text == "remove T2" &&
-        c.lines[2].text == "press the button" && c.corner == "since 14:05");
+        c.lines[1].size == Size::MEDIUM && c.lines[2].text == "press the button" &&
+        c.lines[2].size == Size::MEDIUM && c.corner == "since 14:05");
   c = compose(view(Mode::TOOL_CHANGE, 2, 4, 40));
   CHECK(c.corner == "40 min");  // no clock
   c = compose(view(Mode::TOOL_CHANGE, -1, 4));
@@ -461,11 +462,40 @@ static void test_journal() {
   v = j.observe(t, 64000, clock + 49 * 60);
   CHECK(v.mode == Mode::DONE && v.done_minutes == 47 && v.since_clock == 14 * 60 + 49 && !v.stopped);
   CHECK(compose(v).title == "Job done");
-  // Done stays until the next job, or for 12 hours; then idle, with the last job.
+  // Done stays until the next job: hours on, and through the Z1 going to sleep.
   CHECK(j.observe(t, 64000 + 3600000, clock + 2 * 3600).mode == Mode::DONE);
-  v = j.observe(t, 64000 + 12 * 3600000u, -1);
-  CHECK(v.mode == Mode::IDLE && v.done_minutes == 47 && v.since_clock == 14 * 60 + 49);
+  CHECK(j.take_changed() && !j.take_changed());  // the job ended: save it, once
+  t.on_status(64000 + 2 * 3600000u, status("<Sleep|T:2,1.4,-1>"));
+  v = j.observe(t, 64000 + 2 * 3600000u, clock + 3 * 3600);
+  CHECK(v.mode == Mode::DONE && v.done_minutes == 47 && v.since_clock == 14 * 60 + 49);  // when it ended
+  t.on_status(64000 + 13 * 3600000u, status("<Idle|T:2,1.4,-1>"));
+  v = j.observe(t, 64000 + 13 * 3600000u, -1);
+  CHECK(v.mode == Mode::DONE && v.since_clock == 14 * 60 + 49);
   CHECK(j.observe(t, 64000 + 25 * 3600000u, -1).since_clock == -1);  // a day on: no clock time
+  // A restart of the ESP: the record brings it back, without the clock time.
+  const DoneRecord rec = j.record();
+  CHECK(rec.valid == 1 && rec.minutes == 47 && rec.stopped == 0);
+  Journal jr;
+  jr.restore(rec, 0);
+  v = jr.observe(t, 100, -1);
+  CHECK(v.mode == Mode::DONE && v.done_minutes == 47 && v.since_clock == -1);
+  // The next job ends it, and that is saved too.
+  CHECK(!jr.take_changed());
+  t.on_status(200, status("<Run|T:2,1.4,-1|P:7,1,5>"));
+  CHECK(jr.observe(t, 200, -1).mode == Mode::JOB && jr.take_changed() && jr.record().valid == 0);
+  Journal jn;
+  jn.restore(DoneRecord{}, 0);  // nothing saved: nothing to show
+  t.on_status(300, status("<Idle|T:2,1.4,-1>"));
+  CHECK(jn.observe(t, 300, -1).mode == Mode::IDLE);
+  // With a limit, done turns into idle with the last job after it.
+  Journal jt(3600000);
+  Tracker tt;
+  tt.on_status(0, status("<Run|T:4,1.4,-1|P:7,1,600>"));
+  jt.observe(tt, 0, -1);
+  tt.on_status(1, status("<Idle|T:4,1.4,-1>"));
+  CHECK(jt.observe(tt, 1, -1).mode == Mode::DONE);
+  v = jt.observe(tt, 1 + 3600000, -1);
+  CHECK(v.mode == Mode::IDLE && v.done_minutes == 10);
 
   // The time of day the job should end, rounded up to the step.
   Tracker l;
@@ -583,11 +613,11 @@ static void test_layout(const Preset &p, const char *svg_dir) {
     }
     CHECK(ok);
     // Red only where it is worth a full refresh: an alarm, a finished job, a
-    // bit that is not what the bit list says.
+    // tool change, a bit that is not what the bit list says.
     bool red = false;
     for (const auto &o : c.ops) red = red || o.ink == Ink::ACCENT;
-    const bool critical = v.mode == Mode::ALARM || v.mode == Mode::DONE || v.check == BitCheck::MISMATCH ||
-                          v.check == BitCheck::UNLISTED;
+    const bool critical = v.mode == Mode::ALARM || v.mode == Mode::DONE || v.mode == Mode::TOOL_CHANGE ||
+                          v.check == BitCheck::MISMATCH || v.check == BitCheck::UNLISTED;
     if (red != critical) std::printf("  %s %s: red %s\n", p.name.c_str(), name.c_str(), red ? "where it should not be" : "missing");
     CHECK(red == critical);
     if (!k.hero.empty()) {

@@ -1,6 +1,7 @@
 #include "z1_screen_component.h"
 
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/components/z1/z1_screen_samples.h"
 
@@ -60,6 +61,16 @@ void Z1Screen::set_display(display::Display *d) {
   d->set_writer([this](display::Display &it) { this->draw_(it); });
 }
 
+void Z1Screen::setup() {
+  // "Job done" stays until the next job, also across a restart of the ESP.
+  this->done_pref_ = global_preferences->make_preference<::z1lib::DoneRecord>(fnv1_hash("z1_screen_done"));
+  ::z1lib::DoneRecord saved;
+  if (this->done_pref_.load(&saved) && saved.valid == 1) {
+    this->journal_.restore(saved, millis());
+    ESP_LOGI(TAG, "Last job from before the restart: %d min%s", (int) saved.minutes, saved.stopped ? ", stopped" : "");
+  }
+}
+
 void Z1Screen::loop() {
   const uint32_t now = millis();
   if (now - this->last_check_ < 250) return;
@@ -73,6 +84,11 @@ void Z1Screen::loop() {
   // Every check, not only when drawing: the journal notices a job ending.
   const ::z1lib::View v = this->journal_.observe(this->z1_->tracker(), now, this->clock_seconds_(), this->minute_step_);
   this->current_ = v;
+  if (this->journal_.take_changed()) {
+    const ::z1lib::DoneRecord r = this->journal_.record();
+    this->done_pref_.save(&r);
+    global_preferences->sync();  // twice a job: at its end and at the next one's start
+  }
   if (!this->refresher_.due(v, now)) return;
   if (this->busy_ && this->busy_()) return;  // ask again once it is done
   this->next_ = v;

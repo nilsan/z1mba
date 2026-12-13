@@ -19,7 +19,7 @@
 - [ ] Fonts that read across the room, from the machine
 - [ ] Offer `fast_refresh` upstream to ESPHome's epaper_spi, then drop components/z1_epaper
 - [x] Quick refresh without red: the old picture in the red RAM and our own waveform, 1.15 s and no flash (tested on the 2.9")
-- [x] Colour by cost: red only for alarm, job done and a bit-list warning; tool change and hold black and white (black band, the bit to load white in a black box; no inverted screens or red on black: hard to read); job clock and time left by the minute
+- [x] Colour by cost: red only for alarm, job done, a tool change (the band only, since 0.8.0) and a bit-list warning; hold black and white (black band, the bit to load white in a black box; no inverted screens or red on black: hard to read); job clock and time left by the minute
 - [ ] See on a real job: quick refreshes while running and at a tool change, full ones for done and alarms
 - [x] Bit type pictogram (flat, single flute, ball, bull nose, corn, V-bit, chamfer, drill, thread mill, probe, laser) next to the number
 - [ ] Screen preview on the host build (ESPHome `sdl` display) to see the real fonts without hardware

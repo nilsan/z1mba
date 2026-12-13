@@ -20,8 +20,9 @@ void Z1Component::dump_config() {
   } else {
     ESP_LOGCONFIG(TAG, "  Host: found from its UDP %u announcement", ::z1lib::DISCOVERY_PORT);
   }
-  if (!this->tracker_.bit_list().empty())
+  if (!this->tracker_.bit_list().empty()) {
     ESP_LOGCONFIG(TAG, "  Bit list: %u tool numbers", (unsigned) this->tracker_.bit_list().size());
+  }
 }
 
 void Z1Component::loop() {
@@ -40,8 +41,13 @@ void Z1Component::loop() {
     ::z1lib::Announcement a;
     if (!::z1lib::parse_announcement(text, a)) return;
     const bool first = this->tracker_.name().empty();
-    if (this->tracker_.on_announcement(now, a) && first)
+    const std::string was = this->tracker_.ip();
+    if (!this->tracker_.on_announcement(now, a)) return;
+    if (first) {
       ESP_LOGI(TAG, "Found %s at %s:%u", a.name.c_str(), a.ip.c_str(), a.port);
+    } else if (this->tracker_.ip() != was) {
+      ESP_LOGI(TAG, "%s moved from %s to %s", a.name.c_str(), was.c_str(), a.ip.c_str());
+    }
   });
 
   if (this->client_.busy()) {

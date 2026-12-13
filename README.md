@@ -101,11 +101,11 @@ included, are black and white and can follow the machine by the minute.
 
 | Idle | white | "Ready"; the last job, how long and when it ended |
 | Running | black band, job clock (the whole job's cutting time) | time left, "next T3 in 15 min" (or "last bit"), "done about 15:10", the bit's size, spindle rpm; a feed or spindle override other than 100 %; a progress bar split where the bit changes |
-| Tool change | black band, "Change 2 of 4" (or "Tool change"), "since 14:21" | the bit to load, white in a black box; what it is ("Drill 1 mm", or "Insert T2" without a tool table), "remove T4", what comes after ("then T5 in 10 min", "last bit") or "press the button"; after the button "measuring length" while the Z1 measures the bit on its sensor |
+| Tool change | red band, "Change 2 of 4" (or "Tool change"), "since 14:21" | the bit to load, white in a black box; what it is ("Drill 1 mm", or "Insert T2" without a tool table), "remove T4", what comes after ("then T5 in 10 min", "last bit") or "press the button"; after the button "measuring length" while the Z1 measures the bit on its sensor |
 | Hold, Paused | black band | "Job paused", "resume on the Z1" |
-| Job done | red band, the time it ended | how long it took as the big text ("1h47") on red, "cutting time", the bit in the spindle (for 12 hours, or until the next job) |
+| Job done | red band, the time it ended | how long it took as the big text ("1h47") on red, "cutting time", the bit in the spindle; stays until the next job, also while the Z1 sleeps and across a restart of the ESP (then without the time) |
 | Alarm | red band | "!" on red, the reason |
-| Offline, asleep | white | "Z1 offline" or "Z1 asleep", and since when |
+| Offline, asleep | white | "Z1 offline" or "Z1 asleep", and since when (asleep after a job: Job done) |
 
 Clock times come from the network (SNTP) and only change with the state, so they never
 cost a refresh of their own. `tests/run.sh` with `Z1_SVG=dir` writes a picture of every
@@ -221,6 +221,9 @@ z1:
   host: 192.168.1.50                 # pin the address (give the Z1 a fixed DHCP lease)
   machine_name: Makera_Z1_000000     # only follow this one, if there are several
 ```
+
+With `machine_name:` set, `host:` is only where to start: when the Z1 gets a new DHCP
+address, z1mba follows its announcement there. Without a name, a pinned `host:` stays put.
 
 Then build and flash that file instead: `esphome run z1mba.local.yaml`.
 

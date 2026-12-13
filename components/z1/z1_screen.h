@@ -190,12 +190,48 @@ inline View make_view(const Tracker &t, uint32_t now, int minute_step = 5) {
 }
 
 
+// The last job, kept across a restart of the ESP (z1_screen saves it in flash).
+struct DoneRecord {
+  uint8_t valid = 0;  // 1: a job ended and no new one has started
+  uint8_t stopped = 0;
+  int32_t minutes = -1;
+};
+
 // The View plus what the Tracker alone cannot say: that a job has just ended
 // (and how long it took), and the clock times things happened at. clock_s is
 // the time of day in seconds, -1 when the clock is not set.
+//
+// "Job done" stays until the next job starts, through the Z1 going idle or to
+// sleep; done_for_ms > 0 turns it into idle with the last job after that long.
 class Journal {
  public:
-  explicit Journal(uint32_t done_for_ms = 12UL * 3600 * 1000) : done_for_ms_(done_for_ms) {}
+  explicit Journal(uint32_t done_for_ms = 0) : done_for_ms_(done_for_ms) {}
+
+  // The last job from before a restart: done again, without the clock time
+  // (the day it ended is not known).
+  void restore(const DoneRecord &r, uint32_t now) {
+    if (r.valid != 1 || in_job_) return;
+    done_ = true;
+    stopped_ = r.stopped != 0;
+    done_minutes_ = r.minutes;
+    done_at_ = now;
+    done_clock_ = -1;
+  }
+  DoneRecord record() const {
+    DoneRecord r;
+    if (done_) {
+      r.valid = 1;
+      r.stopped = stopped_ ? 1 : 0;
+      r.minutes = done_minutes_;
+    }
+    return r;
+  }
+  // True once after a job ended or a new one started: time to save record().
+  bool take_changed() {
+    const bool c = changed_;
+    changed_ = false;
+    return c;
+  }
 
   View observe(const Tracker &t, uint32_t now, int32_t clock_s, int minute_step = 5) {
     View v = make_view(t, now, minute_step);
@@ -212,6 +248,7 @@ class Journal {
       if (!in_job_) stopped_ = false;  // a new job
       job_seconds_ = t.job_seconds(now);
       in_job_ = true;
+      if (done_) changed_ = true;
       done_ = false;
       if (v.mode == Mode::ALARM) stopped_ = true;
     } else if (in_job_) {
@@ -220,20 +257,22 @@ class Journal {
       done_at_ = now;
       done_minutes_ = static_cast<int>((job_seconds_ + 30) / 60);
       done_clock_ = clock_min;
+      changed_ = true;
     }
     last_mode_ = v.mode;
 
     if (v.mode == Mode::TOOL_CHANGE || v.mode == Mode::SLEEP) v.since_clock = began_clock_;
     if (v.left_minutes >= 0 && clock_min >= 0)
       v.finish_clock = (clock_min + v.left_minutes + step - 1) / step * step % (24 * 60);
-    if (v.mode == Mode::IDLE && done_) {
-      // "Job done" for a while, then idle with the last job beside the bit;
-      // its clock time only for a day, after that it would mislead.
+    if ((v.mode == Mode::IDLE || v.mode == Mode::SLEEP) && done_) {
+      // "Job done" until the next job (or done_for_ms, then idle with the last
+      // job beside the bit); its clock time only for a day, after that it would mislead.
       const uint32_t ago = now - done_at_;
-      if (ago < done_for_ms_) v.mode = Mode::DONE;
+      if (done_for_ms_ == 0 || ago < done_for_ms_) v.mode = Mode::DONE;
+      else if (v.mode == Mode::SLEEP) return v;
       v.done_minutes = done_minutes_;
       v.stopped = stopped_;
-      if (ago < 24UL * 3600 * 1000) v.since_clock = done_clock_;
+      v.since_clock = ago < 24UL * 3600 * 1000 ? done_clock_ : -1;
     }
     return v;
   }
@@ -241,7 +280,7 @@ class Journal {
  private:
   uint32_t done_for_ms_;
   Mode last_mode_ = Mode::OFFLINE;
-  bool in_job_ = false, done_ = false, stopped_ = false;
+  bool in_job_ = false, done_ = false, stopped_ = false, changed_ = false;
   uint32_t job_seconds_ = 0, done_at_ = 0;
   int done_minutes_ = -1, done_clock_ = -1, began_clock_ = -1;
 };
@@ -396,9 +435,9 @@ inline Content compose(const View &v) {
       c.lines[1] = {"resume on the Z1"};
       break;
     case Mode::TOOL_CHANGE: {
-      // Black and white: a tool change is the everyday reason to go to the
-      // machine, and it redraws in a second. The bit to load white in a black box.
-      c.band = Band::BUSY;
+      // A red band: the reason to go to the machine, worth the slower full
+      // refresh red needs. The bit to load white in a black box.
+      c.band = Band::ALERT;
       // "Change 3 of 4" when the job file tells; the band's red says the rest.
       c.title = v.steps >= 2 && v.step >= 0
                     ? "Change " + std::to_string(v.step + 1) + " of " + std::to_string(v.steps)
@@ -409,8 +448,11 @@ inline Content compose(const View &v) {
       // Up to three lines, most useful first: the bit to load (its type and
       // size say more than the number, which is big already), a bit that is not
       // what the list says, the bit that comes out, and what comes after this.
+      // All in the medium size, to read from a step away; draw() falls back to
+      // the small one for a line that is too wide.
       int n = 0;
       const auto add = [&](Line l) {
+        l.size = Size::MEDIUM;
         if (n < 3 && !l.text.empty()) c.lines[n++] = l;
       };
       Line after;

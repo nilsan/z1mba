@@ -10,12 +10,14 @@
 #include "esphome/components/z1/z1_component.h"
 #include "esphome/components/z1/z1_screen.h"
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 
 namespace esphome {
 namespace z1_screen {
 
 class Z1Screen : public Component {
  public:
+  void setup() override;
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
@@ -51,6 +53,7 @@ class Z1Screen : public Component {
 
   time::RealTimeClock *clock_{nullptr};
   ::z1lib::Journal journal_;
+  ESPPreferenceObject done_pref_;  // the last job, across a restart
   ::z1lib::Refresher refresher_;
   int minute_step_{5};
   ::z1lib::View next_, current_;
